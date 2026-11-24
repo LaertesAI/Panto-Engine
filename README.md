@@ -49,7 +49,7 @@ examples, it never scores a run.
 
 | Step | Student | Machine |
 |---|---|---|
-| 1 | Qwen2.5-0.5B | one PC with an RTX 3050 and 6 GB |
+| 1 | Qwen2.5-0.5B | one PC with 6 GB of graphics memory |
 | 2 | Qwen or another small model | a rented GPU server |
 | 3 | a larger model | a larger server |
 
