@@ -3,24 +3,63 @@
 The training engine of Laertes. The name is short for Pantognostis, Greek for "the one who knows all": the engine
 keeps the record of every run and of every error a model made.
 
-State on 2026-11-24: this repository holds the plan. No code is written yet. The first loop is taken from the first
-training run of Nostos (tool calling) on Qwen2.5-0.5B.
+Version 0.1.0 (2026-11-25). The engine trains a small student with LoRA, lets a larger open teacher label the
+training data, and measures every run on frozen test sets: correctness per subset, kinds of error, speed per call
+and memory. The first task on the engine is Nostos v2 (tool calling, `../models/nostos/v2`).
 
 ## What the engine does
 
 One loop with six stages. Each stage reads files and writes files, so a loop can stop and go on at any stage.
 
-| Stage | Input | Output | Who works |
+| Stage | Command | Input | Output |
 |---|---|---|---|
-| 1. `data` | templates, slot lists, earlier error reports | candidate examples | scripts, later the teacher |
-| 2. `filter` | candidates, every test set | examples without duplicates and without overlap with a test set | rules (the job of Klea) |
-| 3. `teach` | examples | teacher answers with token probabilities, checked against the gold answer | a larger open model |
-| 4. `train` | checked examples | an adapter for the student | LoRA on the student model |
-| 5. `eval` | the adapter, the frozen test set | counts per measure, one line per test question | scoring script with gold answers |
-| 6. `critique` | the wrong answers of stage 5 | an error report: kind of error, count, examples, proposed new templates | a larger model as critic |
+| 1 | `panto data TASK --split test\|train` | templates and slot lists of the task | frozen test sets once, training candidates |
+| 2 | `panto filter TASK` | candidates, every test set | training file without duplicates and without test overlap, `filter_check.json` |
+| 3 | `panto teach TASK --run ID` | training file | top 64 log probabilities of the teacher at every gold token, token agreement per kind |
+| 4 | `panto train TASK --run ID --mode gold\|soft\|mix` | training file, teacher labels | LoRA adapter of the student |
+| 5 | `panto eval TASK --run ID [--guard]` and `panto bench` | adapter, frozen test sets | one line per question, counts per subset, speed |
+| 6 | `panto critique TASK --run ID --set S` | wrong answers of stage 5 | error report by kind of error and gold tool |
 
-Stage 6 feeds stage 1 of the next round. The test set stays the measure. The critic sorts errors and proposes
-examples, it never scores a run.
+`panto loop TASK --run ID` runs stages 3 to 6 in a row. `panto compare TASK A B --set S` tests two runs against each
+other with the exact McNemar test per subset. `panto runs TASK` prints the table of all runs.
+`panto probe TASK --run ID "request"` answers one request with its timing. `panto export TASK --run ID --out DIR`
+writes the student with merged adapter as a plain model folder. `panto selftest` runs the unit tests.
+
+Every GPU command first waits until no other Python process holds more than 1 GiB on the card, so two sessions on
+one PC never train at the same time.
+
+## What it measures
+
+| Measure | Where | Meaning |
+|---|---|---|
+| `call_ok` | `eval/SET/metrics.json` | the whole answer equals the gold answer, strict JSON, types included (true is not 1) |
+| `name_ok` | same | the tool name equals the gold name |
+| `valid_json` | same | the part after the thought is exactly one JSON object |
+| `host_ok` | same | the thought names the right host and whether it has memory |
+| `call_ok_ci95` | same | Wilson interval of `call_ok` |
+| subsets | same | all, call, none_fits, no_memory, plugins, held_out, per host, per language |
+| categories | same | right, wrong_tool, said_none_but_tool_fits, called_but_none_fits, invented_tool, argument_missing, argument_extra, argument_value, words_around_json, invalid_json |
+| batched speed | same | seconds for the whole set, requests per second, mean new tokens, peak memory |
+| `ttft_s` | `bench_DEVICE.json` | one request alone: prefill plus the first token |
+| `total_s` | same | one request alone: until the call is complete (mean, median, 90th percentile) |
+| `decode_tok_s` | same | new tokens per second after the first |
+| `thought_tokens` | same | tokens of the thought, the price of thinking |
+| `train_seconds`, `tokens_per_s` | `train.json` | training time, throughput, loss curve, peak memory |
+| `token_agreement` | `teach.json` | share of gold tokens that are the teacher's first choice, per kind |
+| GPU minutes | `jobs.jsonl` | one line per job |
+
+## Run folder
+
+`TASK/runs/ID/` holds `settings.json` (every command line with time), `train.json`, `teach.json`, `eval/SET/pred.jsonl`
+and `metrics.json`, `bench_*.json`, `critique_*.md`, `compare_*.json` and `jobs.jsonl`. Adapters and teacher labels
+are large and lie under `~/.cache/laertes/panto/TASK/ID/`. The run id `base` is the student without adapter.
+
+## A task
+
+A task is a folder with `task.json` and a Python module. `task.json` names the module, the class, the student, the
+teacher, the data folder, the test sets and the training file. The class extends a task kind of the engine
+(today `panto.tasks.toolcall.ToolCallTask`) and implements `build(split)`. The kind holds prompt, target, parsing,
+scoring, guard and subsets.
 
 ## Rules
 
@@ -32,18 +71,17 @@ examples, it never scores a run.
 5. A run on rented hardware or through a paid API waits for a yes and has a spending limit.
 6. A result from one run and one seed says so.
 
-## Planned commands
+## Use
 
-| Command | Stage |
-|---|---|
-| `panto data TASK` | 1 |
-| `panto filter TASK` | 2 |
-| `panto teach TASK --teacher MODEL` | 3 |
-| `panto train TASK --student MODEL` | 4 |
-| `panto eval TASK --run ID` | 5 |
-| `panto critique TASK --run ID --critic MODEL` | 6 |
-| `panto loop TASK --rounds N` | all six, N times |
-| `panto runs` | list of runs with their measures |
+```bash
+pip install -e .            # or: python -m panto.cli ...
+panto selftest
+panto data ../models/nostos/v2 --split test
+panto data ../models/nostos/v2 --split train
+panto filter ../models/nostos/v2
+panto loop ../models/nostos/v2 --run think-mix --mode mix
+panto runs ../models/nostos/v2
+```
 
 ## Models and hardware, in order
 

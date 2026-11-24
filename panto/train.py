@@ -1,0 +1,158 @@
+"""Stage 4: LoRA on the student.
+
+Modes: gold  cross entropy on the target text
+       soft  KL divergence to the teacher's top-k log probabilities at every target token
+       mix   gold + weight * soft (default weight 0.5); rows without soft labels count with gold alone
+The output layer runs in chunks of 192 positions, so the memory stays bounded on a 6 GB card.
+"""
+import math
+import os
+import random
+import time
+
+import torch
+from torch.utils.checkpoint import checkpoint
+
+from .gpu import Timer, log_job, peak_mib
+from .io import file_hash, now, read_jsonl, write_json
+from .models import end_text, inner_and_head, load_student, load_tok
+
+CHUNK = 192
+LORA_TARGETS = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
+
+
+def _ce_chunk(head, h, t):
+    return torch.nn.functional.cross_entropy(head(h).float(), t, reduction="sum")
+
+
+def _kl_chunk(head, h, tix, tlp):
+    lps = torch.log_softmax(head(h).float(), -1)
+    pt = torch.softmax(tlp, -1)                          # teacher top k, scaled to sum 1
+    return (pt * (torch.log(pt + 1e-12) - lps.gather(-1, tix))).sum()
+
+
+def batch_loss(model, batch, dev, weight):
+    inner, head = inner_and_head(model)
+    L = max(len(b["ids"]) for b in batch)
+    ids = torch.full((len(batch), L), 0, dtype=torch.long)
+    att = torch.zeros((len(batch), L), dtype=torch.long)
+    for i, b in enumerate(batch):                         # right padding: positions start at 0 for every row
+        ids[i, :len(b["ids"])] = torch.tensor(b["ids"])
+        att[i, :len(b["ids"])] = 1
+    h = inner(input_ids=ids.to(dev), attention_mask=att.to(dev)).last_hidden_state
+    ce, kl, n_ce, n_kl = 0.0, 0.0, 0, 0
+    hs, ts = [], []
+    for i, b in enumerate(batch):
+        if b.get("ce", True):
+            p0, m = b["p0"], b["m"]
+            hs.append(h[i, p0 - 1:p0 - 1 + m])
+            ts.append(torch.tensor(b["ids"][p0:p0 + m], device=dev))
+    if hs:
+        hs, ts = torch.cat(hs), torch.cat(ts)
+        for c in range(0, hs.shape[0], CHUNK):
+            ce = ce + checkpoint(_ce_chunk, head, hs[c:c + CHUNK], ts[c:c + CHUNK], use_reentrant=False)
+        n_ce = hs.shape[0]
+    soft = [(i, b) for i, b in enumerate(batch) if b.get("soft") is not None]
+    if soft and weight > 0:
+        hs = torch.cat([h[i, b["p0"] - 1:b["p0"] - 1 + b["m"]] for i, b in soft])
+        tix = torch.cat([b["soft"][0] for _, b in soft]).to(dev).long()
+        tlp = torch.cat([b["soft"][1] for _, b in soft]).to(dev).float()
+        for c in range(0, hs.shape[0], CHUNK):
+            kl = kl + checkpoint(_kl_chunk, head, hs[c:c + CHUNK], tix[c:c + CHUNK], tlp[c:c + CHUNK], use_reentrant=False)
+        n_kl = hs.shape[0]
+    loss = (ce / max(1, n_ce) if n_ce else 0.0) + (weight * kl / max(1, n_kl) if n_kl else 0.0)
+    return loss, n_ce, n_kl
+
+
+def run(task, run_dir, out_dir, mode="mix", think=True, epochs=1, lr=3e-4, seed=0, weight=0.5, rank=16,
+        batch_size=12, token_budget=7000, soft_path=None, data_file=None, probe=0, limit=0):
+    from peft import LoraConfig, get_peft_model
+    spec = task.spec
+    t0 = time.time()
+    data_file = data_file or os.path.join(spec.path("data"), spec["train_file"])
+    rows = read_jsonl(data_file)
+    if limit:
+        rows = rows[:limit]
+    tok = load_tok(spec["student"])
+    eot = end_text(tok)
+    soft = torch.load(soft_path) if (soft_path and mode != "gold") else {}
+    ex, aligned = [], 0
+    for r in rows:
+        p = tok(task.prompt(tok, r, think), add_special_tokens=False).input_ids
+        a = tok(task.target(r, think) + eot, add_special_tokens=False).input_ids
+        e = {"ids": p + a, "p0": len(p), "m": len(a), "ce": mode != "soft"}
+        s = soft.get(r["id"])
+        if s is not None and s["ids"] == a:
+            e["soft"] = (s["topk_idx"], s["topk_logp"])
+            aligned += 1
+        elif mode == "soft":
+            continue                                      # soft mode trains only on rows with teacher labels
+        ex.append(e)
+    order = sorted(range(len(ex)), key=lambda i: len(ex[i]["ids"]))
+    batches, i = [], 0
+    while i < len(order):
+        bs = batch_size
+        while bs > 1 and len(ex[order[min(i + bs, len(order)) - 1]]["ids"]) * bs > token_budget:
+            bs -= 1
+        batches.append(order[i:i + bs])
+        i += bs
+    dev = "cuda"
+    model = load_student(spec["student"])
+    model.config.use_cache = False
+    model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+    model.enable_input_require_grads()
+    random.seed(seed)
+    torch.manual_seed(seed)
+    cfg = LoraConfig(r=rank, lora_alpha=2 * rank, lora_dropout=0.05, target_modules=LORA_TARGETS, bias="none",
+                     task_type="CAUSAL_LM")
+    pm = get_peft_model(model, cfg)
+    pm.train()
+    params = [p for p in pm.parameters() if p.requires_grad]
+    opt = torch.optim.AdamW(params, lr=lr, weight_decay=0.0)
+    total = len(batches) * epochs
+    warm = max(1, int(0.05 * total))
+    sched = torch.optim.lr_scheduler.LambdaLR(
+        opt, lambda s: min(1.0, (s + 1) / warm) * (0.1 + 0.9 * 0.5 * (1 + math.cos(math.pi * min(1.0, s / total)))))
+    rng = random.Random(seed)
+    log, step, tokens = [], 0, 0
+    torch.cuda.reset_peak_memory_stats()
+    print(f"{len(ex)} examples ({aligned} with teacher labels), {len(batches)} batches, {total} steps, mode {mode}, "
+          f"think {think}", flush=True)
+    with Timer() as t:
+        for ep in range(epochs):
+            bo = list(range(len(batches)))
+            rng.shuffle(bo)
+            for b in bo:
+                batch = [ex[i] for i in batches[b]]
+                with torch.autocast("cuda", dtype=torch.bfloat16):
+                    loss, n_ce, n_kl = batch_loss(pm, batch, dev, weight if mode != "gold" else 0.0)
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(params, 1.0)
+                opt.step()
+                sched.step()
+                opt.zero_grad(set_to_none=True)
+                tokens += sum(len(e["ids"]) for e in batch)
+                if step % 20 == 0 or step == total - 1:
+                    log.append((step, round(float(loss), 4)))
+                    print(f"step {step}/{total} loss {float(loss):.4f} {time.time() - t0:.0f} s", flush=True)
+                step += 1
+                if probe and step >= probe:
+                    break
+            if probe and step >= probe:
+                break
+    meta = dict(stage="train", time=now(), mode=mode, think=think, base=spec["student"], teacher=spec.get("teacher"),
+                data_file=os.path.basename(data_file), data_hash=file_hash(data_file), examples=len(ex),
+                with_teacher_labels=aligned, batches=len(batches), steps=step, epochs=epochs, lr=lr, seed=seed,
+                kl_weight=weight if mode != "gold" else 0.0, rank=rank, alpha=2 * rank, train_seconds=round(t.s, 1),
+                tokens=tokens, tokens_per_s=round(tokens / max(t.s, 1e-9)),
+                trainable_params=sum(p.numel() for p in params), first_loss=log[0][1] if log else None,
+                final_loss=log[-1][1] if log else None, loss_log=log, peak_mib=peak_mib())
+    if probe:
+        meta["probe"] = True
+        meta["est_epoch_s"] = round(sum(len(e["ids"]) for e in ex) / max(1, meta["tokens_per_s"]))
+        print({k: v for k, v in meta.items() if k != "loss_log"})
+        return meta
+    pm.save_pretrained(out_dir)
+    write_json(os.path.join(run_dir, "train.json"), meta)
+    log_job(run_dir, "train", time.time() - t0, steps=step)
+    return meta

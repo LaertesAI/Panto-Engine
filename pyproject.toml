@@ -1,0 +1,16 @@
+[project]
+name = "panto-engine"
+version = "0.1.0"
+description = "Training and measuring engine of Laertes: data, filter, teacher, LoRA student, evaluation, speed bench, error report"
+requires-python = ">=3.10"
+dependencies = ["torch", "transformers>=4.45", "peft", "bitsandbytes", "numpy"]
+
+[project.scripts]
+panto = "panto.cli:main"
+
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["panto*"]

@@ -1,0 +1,145 @@
+"""Unit tests of the engine. CPU only. The tests with a tokenizer run when Qwen2.5-0.5B is in the local cache."""
+import os
+import unittest
+
+os.environ.setdefault("HF_HUB_OFFLINE", "1")
+os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
+
+from panto.report import filter_rows, mcnemar
+from panto.tasks import toolcall as tc
+
+CAT = {"read": {"name": "read", "description": "Read a file.",
+                "inputSchema": {"type": "object", "properties": {"path": {"type": "string"}, "offset": {"type": "integer"}}}},
+       "memory_go": {"name": "memory_go", "description": "Follow the memory map.",
+                     "inputSchema": {"type": "object", "properties": {"query": {"type": "string"}}}}}
+ROW = dict(id="x1", host="penelope", plugins=["github"], tools=["read", "memory_go"], request="Read src/a.rs from line 4.",
+           gold={"name": "read", "arguments": {"path": "src/a.rs", "offset": 4}}, kind="call")
+NOMEM = dict(id="x2", host="claude-code", plugins=[], tools=["read"], request="What did I store about git?",
+             gold={"name": None}, kind="no_memory")
+
+
+class Task(tc.ToolCallTask):
+    def __init__(self):
+        super().__init__({})
+        self.catalog = CAT
+
+
+class TestFormat(unittest.TestCase):
+    def test_target_with_thought(self):
+        t = tc.target(ROW)
+        self.assertTrue(t.startswith("<think>\n- host: penelope, memory yes\n- tool: read\n- args: path, offset\n</think>\n"))
+        self.assertTrue(t.endswith('{"name": "read", "arguments": {"path": "src/a.rs", "offset": 4}}'))
+
+    def test_target_no_memory(self):
+        t = tc.target(NOMEM)
+        self.assertIn("- host: claude-code, memory no", t)
+        self.assertIn("- tool: none, memory needs penelope", t)
+        self.assertTrue(t.endswith('{"name": null}'))
+
+    def test_user_text(self):
+        u = tc.user_text(ROW, CAT)
+        self.assertIn("Host: penelope\nMemory: yes\nPlugins: github\nTools:\n", u)
+        self.assertTrue(u.endswith("Request: Read src/a.rs from line 4."))
+
+    def test_without_thought(self):
+        self.assertEqual(tc.target(ROW, think=False), '{"name": "read", "arguments": {"path": "src/a.rs", "offset": 4}}')
+
+
+class TestScore(unittest.TestCase):
+    def test_right(self):
+        s = tc.score_row(ROW, tc.target(ROW))
+        self.assertTrue(s["call_ok"] and s["valid_json"] and s["host_ok"])
+        self.assertEqual(s["category"], "right")
+
+    def test_key_order_free(self):
+        out = '<think>\n- host: penelope, memory yes\n</think>\n{"arguments": {"offset": 4, "path": "src/a.rs"}, "name": "read"}'
+        self.assertTrue(tc.score_row(ROW, out)["call_ok"])
+
+    def test_type_matters(self):
+        out = '{"name": "read", "arguments": {"path": "src/a.rs", "offset": "4"}}'
+        s = tc.score_row(ROW, out)
+        self.assertFalse(s["call_ok"])
+        self.assertEqual(s["category"], "argument_value")
+
+    def test_words_around(self):
+        s = tc.score_row(ROW, 'Sure: {"name": "read", "arguments": {"path": "src/a.rs", "offset": 4}}')
+        self.assertTrue(s["name_ok"])
+        self.assertFalse(s["call_ok"])
+        self.assertEqual(s["category"], "words_around_json")
+
+    def test_categories(self):
+        self.assertEqual(tc.score_row(ROW, '{"name": null}')["category"], "said_none_but_tool_fits")
+        self.assertEqual(tc.score_row(ROW, '{"name": "grep", "arguments": {}}')["category"], "invented_tool")
+        self.assertEqual(tc.score_row(ROW, '{"name": "memory_go", "arguments": {}}')["category"], "wrong_tool")
+        self.assertEqual(tc.score_row(ROW, '{"name": "read", "arguments": {"path": "src/a.rs"}}')["category"], "argument_missing")
+        self.assertEqual(tc.score_row(NOMEM, '{"name": "read", "arguments": {}}')["category"], "called_but_none_fits")
+        self.assertEqual(tc.score_row(ROW, "no idea")["category"], "invalid_json")
+
+    def test_aggregate(self):
+        m = tc.aggregate([ROW, NOMEM], [tc.score_row(ROW, tc.target(ROW)), tc.score_row(NOMEM, '{"name": "read"}')])
+        self.assertEqual(m["all"]["call_ok"], 1)
+        self.assertEqual(m["no_memory"]["call_ok"], 0)
+        self.assertEqual(m["categories"]["right"], 1)
+
+    def test_finished(self):
+        self.assertFalse(tc.json_closed_after_think('<think>\n- a {x}\n'))
+        self.assertTrue(tc.json_closed_after_think('<think>\n- a\n</think>\n{"name": "a", "arguments": {"t": "}"}}'))
+        self.assertFalse(tc.json_closed_after_think('<think></think>\n{"name": "a", "arguments": {"t": "}"'))
+
+
+class TestStats(unittest.TestCase):
+    def test_mcnemar(self):
+        self.assertEqual(mcnemar(0, 0), 1.0)
+        self.assertAlmostEqual(mcnemar(10, 0), 2 / 1024)
+        self.assertEqual(mcnemar(5, 5), 1.0)
+
+    def test_wilson(self):
+        lo, hi = tc.wilson(50, 100)
+        self.assertTrue(0.40 < lo < 0.41 and 0.59 < hi < 0.60)
+
+    def test_filter(self):
+        t = Task()
+        train = [dict(ROW, id="a"), dict(ROW, id="b"), dict(ROW, id="c", request="Read config/x.yaml.")]
+        test = {"t": [dict(ROW, id="t1", request="Read config/x.yaml.", slots={})]}
+        kept, drop = filter_rows(t, train, test)
+        self.assertEqual([r["id"] for r in kept], ["a"])
+        self.assertEqual(drop, {"duplicate": 1, "test_request": 1})
+
+
+def _tok():
+    try:
+        from transformers import AutoTokenizer
+        return AutoTokenizer.from_pretrained("Qwen/Qwen2.5-0.5B-Instruct")
+    except Exception:
+        return None
+
+
+@unittest.skipIf(_tok() is None, "tokenizer not in the local cache")
+class TestGuard(unittest.TestCase):
+    def setUp(self):
+        import torch
+        self.torch = torch
+        self.tok = _tok()
+        self.g = tc.NameGuard(self.tok, ["read", "memory_go"], think=True)
+
+    def pick(self, text, prefer):
+        scores = self.torch.zeros(len(self.tok))
+        for i, t in enumerate(prefer):
+            scores[self.tok(t, add_special_tokens=False).input_ids[0]] = 10 - i
+        self.g.filter(text, scores)
+        return self.tok.decode([int(scores.argmax())])
+
+    def test_free_inside_thought(self):
+        self.assertEqual(self.pick("<think>\n- host", [" grep"]), " grep")
+
+    def test_name_forced(self):
+        text = '<think>\n- tool: read\n</think>\n{"name": "'
+        self.assertEqual(self.pick(text, ["grep", "read"]), "read")
+
+    def test_arguments_free(self):
+        text = '<think>\n</think>\n{"name": "read", "arguments": '
+        self.assertEqual(self.pick(text, ["{\""]), '{"')
+
+
+if __name__ == "__main__":
+    unittest.main()
