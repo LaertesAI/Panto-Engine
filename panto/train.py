@@ -19,6 +19,33 @@ from .models import end_text, inner_and_head, load_student, load_tok
 
 CHUNK = 192
 LORA_TARGETS = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
+_SUB = {"q_proj": "self_attn", "k_proj": "self_attn", "v_proj": "self_attn", "o_proj": "self_attn",
+        "gate_proj": "mlp", "up_proj": "mlp", "down_proj": "mlp"}
+
+
+def lora_targets(layers=None):
+    """The module names LoRA attaches to. layers=None: the seven module types in every layer (the default).
+    layers={index: [module names]}: only those modules in those layers, as full names, so peft matches exactly them."""
+    if layers is None:
+        return list(LORA_TARGETS)
+    out = []
+    for i in sorted(layers, key=int):
+        for m in layers[i]:
+            if m not in _SUB:
+                raise ValueError(f"unknown module {m}")
+            out.append(f"model.layers.{int(i)}.{_SUB[m]}.{m}")
+    if not out:
+        raise ValueError("layers selects no module")
+    return out
+
+
+def layers_from_names(names):
+    """['model.layers.3.mlp.down_proj', ...] -> {3: ['down_proj'], ...}"""
+    out = {}
+    for n in names:
+        parts = n.split(".")
+        out.setdefault(int(parts[parts.index("layers") + 1]), []).append(parts[-1])
+    return out
 
 
 def _ce_chunk(head, h, t):
@@ -65,12 +92,18 @@ def batch_loss(model, batch, dev, weight):
 
 
 def run(task, run_dir, out_dir, mode="mix", think=True, epochs=1, lr=3e-4, seed=0, weight=0.5, rank=16,
-        batch_size=12, token_budget=7000, soft_path=None, data_file=None, probe=0, limit=0):
+        batch_size=12, token_budget=7000, soft_path=None, data_file=None, probe=0, limit=0, layers=None,
+        exclude_ids=None):
     from peft import LoraConfig, get_peft_model
     spec = task.spec
     t0 = time.time()
     data_file = data_file or os.path.join(spec.path("data"), spec["train_file"])
     rows = read_jsonl(data_file)
+    n_excluded = 0
+    if exclude_ids:
+        n0 = len(rows)
+        rows = [r for r in rows if r["id"] not in exclude_ids]
+        n_excluded = n0 - len(rows)
     if limit:
         rows = rows[:limit]
     tok = load_tok(spec["student"])
@@ -103,7 +136,7 @@ def run(task, run_dir, out_dir, mode="mix", think=True, epochs=1, lr=3e-4, seed=
     model.enable_input_require_grads()
     random.seed(seed)
     torch.manual_seed(seed)
-    cfg = LoraConfig(r=rank, lora_alpha=2 * rank, lora_dropout=0.05, target_modules=LORA_TARGETS, bias="none",
+    cfg = LoraConfig(r=rank, lora_alpha=2 * rank, lora_dropout=0.05, target_modules=lora_targets(layers), bias="none",
                      task_type="CAUSAL_LM")
     pm = get_peft_model(model, cfg)
     pm.train()
@@ -143,6 +176,8 @@ def run(task, run_dir, out_dir, mode="mix", think=True, epochs=1, lr=3e-4, seed=
     meta = dict(stage="train", time=now(), mode=mode, think=think, base=spec["student"], teacher=spec.get("teacher"),
                 data_file=os.path.basename(data_file), data_hash=file_hash(data_file), examples=len(ex),
                 with_teacher_labels=aligned, batches=len(batches), steps=step, epochs=epochs, lr=lr, seed=seed,
+                excluded_ids=n_excluded, exclude_dev=bool(exclude_ids),
+                lora_modules=len(lora_targets(layers)) if layers else None,
                 kl_weight=weight if mode != "gold" else 0.0, rank=rank, alpha=2 * rank, train_seconds=round(t.s, 1),
                 tokens=tokens, tokens_per_s=round(tokens / max(t.s, 1e-9)),
                 trainable_params=sum(p.numel() for p in params), first_loss=log[0][1] if log else None,

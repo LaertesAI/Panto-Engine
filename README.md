@@ -9,7 +9,7 @@ and memory. The first task on the engine is Nostos v2 (tool calling, `../models/
 
 ## What the engine does
 
-One loop with six stages. Each stage reads files and writes files, so a loop can stop and go on at any stage.
+One loop with six stages, and two later stages that scan a trained student and edit it. Each stage reads files and writes files, so a loop can stop and go on at any stage.
 
 | Stage | Command | Input | Output |
 |---|---|---|---|
@@ -19,11 +19,48 @@ One loop with six stages. Each stage reads files and writes files, so a loop can
 | 4 | `panto train TASK --run ID --mode gold\|soft\|mix` | training file, teacher labels | LoRA adapter of the student |
 | 5 | `panto eval TASK --run ID [--guard]` and `panto bench` | adapter, frozen test sets | one line per question, counts per subset, speed |
 | 6 | `panto critique TASK --run ID --set S` | wrong answers of stage 5 | error report by kind of error and gold tool |
+| 7 | `panto scan TASK --run ID [--samples 100]` | student with merged adapter, dev split | `scan.json`, `scan_protect.json`, `scan_report.md` |
+| 8 | `panto edit TASK --run ID --scan ID --plan laser\|spectrum` | scan, dev split | new run with `edit.json`, then stage 5 on every frozen set |
 
 `panto loop TASK --run ID` runs stages 3 to 6 in a row. `panto compare TASK A B --set S` tests two runs against each
 other with the exact McNemar test per subset. `panto runs TASK` prints the table of all runs.
 `panto probe TASK --run ID "request"` answers one request with its timing. `panto export TASK --run ID --out DIR`
 writes the student with merged adapter as a plain model folder. `panto selftest` runs the unit tests.
+
+## Scan and edit
+
+`panto data TASK --split dev [--n 400]` draws 300 to 500 rows with a fixed seed from the training file of stage 2 and
+writes `dev.jsonl`. The file is written once. Rows that repeat a test request or hold a test slot value are dropped
+before the draw. Training excludes the rows with `panto train --exclude-dev`. A run trained without this flag has seen
+the dev rows, and `edit.json` says so in `dev_seen_in_parent_training`. Scan and edit read the dev split and never a
+frozen test set.
+
+`panto scan` changes nothing. Per linear matrix it writes the SNR by the Marchenko-Pastur bound on the singular values
+and the effective rank. One backward pass on the dev rows gives the gradient norm per block and, for each MLP matrix,
+the gradient with respect to the top 16 singular values. Super weight candidates are the largest scalars in the
+column of a `down_proj` whose input channel is more than 20 times the median on the dev rows. `scan_protect.json` lists
+them, the embedding and the output layer. A matrix on that list is never edited.
+
+`panto edit` writes a new run, `RUN-laser` or `RUN-spectrum` (`--new` sets the id).
+
+- `laser`: no training. The top 12 MLP matrices of the gradient ranking, without protected ones, are tried at the
+  rank fractions 0.9, 0.8, 0.6, 0.2, 0.1, 0.05 and 0.01 by truncated SVD. Each try is scored on dev with `call_ok`.
+  The best try is applied if it gains at least 1 point. Up to 3 rounds. The result is a merged model folder under
+  `~/.cache/laertes/panto/TASK/NEW/model`, which `eval`, `bench`, `probe` and `export` load like an adapter.
+- `spectrum`: stage 4 again with LoRA only on the top 25 % of the linear matrices by SNR. Data, mode, seed and
+  learning rate come from `train.json` of the parent. `train.run(layers=...)` takes `{layer index: [module names]}`.
+
+Both plans print the `panto eval` and `panto compare` commands for the parent and the new run on every frozen set.
+`edit.json` holds every tried and applied change and four abort checks. Any one of them rejects the edit.
+
+| Check | Decided |
+|---|---|
+| `call_ok` falls by more than 1 point on any frozen set | after `panto eval --guard` and `panto compare` |
+| `valid_json` falls by more than 0.5 points on any frozen set | after `panto eval --guard` |
+| no gain of at least 1 point of `call_ok` on dev | by the edit itself |
+| GPU time above 2 hours | by the edit itself |
+
+An edit counts only when no frozen set is worse and dev is better. It comes from one run and one seed and says so.
 
 Every GPU command first waits until no other Python process holds more than 1 GiB on the card, so two sessions on
 one PC never train at the same time.

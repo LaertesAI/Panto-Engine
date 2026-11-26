@@ -32,11 +32,18 @@ def end_text(tok):
     return "<|im_end|>" if "<|im_end|>" in tok.get_vocab() else tok.eos_token
 
 
+def is_model_dir(path):
+    """True for a plain model folder (config.json, no adapter_config.json)."""
+    return os.path.isfile(os.path.join(path, "config.json")) and not os.path.isfile(os.path.join(path, "adapter_config.json"))
+
+
 def load_student(model_id, adapter=None, dev=None, merge=True):
     """The student in bfloat16 on the GPU (float32 on the CPU), with an adapter merged into the weights."""
     from transformers import AutoModelForCausalLM
     dev = dev or device()
     dtype = torch.bfloat16 if dev == "cuda" else torch.float32
+    if adapter and is_model_dir(adapter):                 # a merged model folder (panto edit): no adapter to apply
+        model_id, adapter = adapter, None
     m = AutoModelForCausalLM.from_pretrained(model_id, dtype=dtype, attn_implementation="sdpa").to(dev).eval()
     if adapter:
         from peft import PeftModel
