@@ -141,5 +141,70 @@ class TestGuard(unittest.TestCase):
         self.assertEqual(self.pick(text, ["{\""]), '{"')
 
 
+class Round10(unittest.TestCase):
+    """Call bias, LoRA scale, anchor KL and selfgen matching (29.11.2026)."""
+
+    def test_call_bias_rules(self):
+        import torch
+        from panto.generate import apply_call_bias
+        lg = torch.zeros(10)
+        apply_call_bias("<think>\n- host: none, memory no\n- tool:", lg, 2.0, 3, 7)
+        self.assertEqual((lg[7].item(), lg[3].item()), (-2.0, 2.0))
+        lg = torch.zeros(10)
+        apply_call_bias("</think>\n\n<tool_call>\n{}", lg, 2.0, 3, 7)
+        self.assertEqual((lg[7].item(), lg[3].item()), (0.0, 0.0))
+
+    def test_calls_match_order_free(self):
+        from panto.selfgen import calls_match
+        row = dict(gold={"name": "a", "arguments": {"x": 1}}, kind="call",
+                   gold_calls=[{"name": "a", "arguments": {"x": 1}}, {"name": "a", "arguments": {"x": 2}}])
+        two = '<tool_call>\n{"name": "a", "arguments": {"x": 2}}\n</tool_call>\n<tool_call>\n{"name": "a", "arguments": {"x": 1}}\n</tool_call>'
+        self.assertTrue(calls_match(tc, row, "<think>\n- tool: a\n</think>\n\n" + two))
+        one = '<tool_call>\n{"name": "a", "arguments": {"x": 1}}\n</tool_call>'
+        self.assertFalse(calls_match(tc, row, "<think>\n- tool: a\n</think>\n\n" + one))
+
+    def test_anchor_zero_at_init_and_scale(self):
+        import torch
+        from peft import LoraConfig, get_peft_model
+        from transformers import Qwen2Config, Qwen2ForCausalLM
+        from panto.train import batch_loss
+        torch.manual_seed(0)
+        cfg = Qwen2Config(vocab_size=64, hidden_size=32, intermediate_size=64, num_hidden_layers=2, num_attention_heads=4,
+                          num_key_value_heads=2, max_position_embeddings=64)
+        pm = get_peft_model(Qwen2ForCausalLM(cfg), LoraConfig(r=4, lora_alpha=8, target_modules=["q_proj", "v_proj"]))
+        batch = [{"ids": list(range(1, 13)), "p0": 6, "m": 6, "ce": False, "anchor": True}]
+        loss, _, _ = batch_loss(pm, batch, "cpu", 0.0, anchor=1.0)
+        self.assertAlmostEqual(float(loss), 0.0, places=5)   # LoRA B starts at zero: student equals base
+        for n, p in pm.named_parameters():
+            if "lora_B" in n:
+                p.data.normal_(0, 0.5)
+        loss, _, _ = batch_loss(pm, batch, "cpu", 0.0, anchor=1.0)
+        self.assertGreater(float(loss), 0.0)
+        loss.backward()
+        self.assertTrue(any(p.grad is not None and p.grad.abs().sum() > 0 for n, p in pm.named_parameters() if "lora_B" in n))
+
+    def test_lora_scale_halves_update(self):
+        import torch
+        from peft import LoraConfig, get_peft_model
+        from transformers import Qwen2Config, Qwen2ForCausalLM
+        from panto.models import scale_lora
+        torch.manual_seed(0)
+        cfg = Qwen2Config(vocab_size=64, hidden_size=32, intermediate_size=64, num_hidden_layers=1, num_attention_heads=4,
+                          num_key_value_heads=2, max_position_embeddings=64)
+        base = Qwen2ForCausalLM(cfg).eval()
+        x = torch.arange(1, 9).unsqueeze(0)
+        y0 = base(x).logits
+        pm = get_peft_model(base, LoraConfig(r=4, lora_alpha=8, target_modules=["q_proj", "v_proj", "o_proj"])).eval()
+        for n, p in pm.named_parameters():
+            if "lora_B" in n:
+                p.data.normal_(0, 0.5)
+        with torch.no_grad():
+            d1 = (pm(x).logits - y0).abs().sum()
+            scale_lora(pm, 0.0)
+            d0 = (pm(x).logits - y0).abs().sum()
+        self.assertGreater(float(d1), 0.0)
+        self.assertAlmostEqual(float(d0), 0.0, places=4)
+
+
 if __name__ == "__main__":
     unittest.main()

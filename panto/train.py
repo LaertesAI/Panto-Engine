@@ -3,6 +3,11 @@
 Modes: gold  cross entropy on the target text
        soft  KL divergence to the teacher's top-k log probabilities at every target token
        mix   gold + weight * soft (default weight 0.5); rows without soft labels count with gold alone
+anchor A (any mode): + A * KL(base || student) at the target tokens, the base being the same model with the adapter
+       switched off (one extra forward pass without gradients, no second model in memory). It keeps the student near
+       the untrained model where the target does not force a change. r9-q3 lost 8 to 33 points against untrained
+       Qwen3-0.6B on official BFCL (28.11.2026). anchor_sources limits the anchor to rows of these sources.
+targets: a jsonl of {"id", "target"} that replaces task.target for those rows (panto selfgen writes it).
 The output layer runs in chunks of 192 positions, so the memory stays bounded on a 6 GB card.
 """
 import math
@@ -58,7 +63,14 @@ def _kl_chunk(head, h, tix, tlp):
     return (pt * (torch.log(pt + 1e-12) - lps.gather(-1, tix))).sum()
 
 
-def batch_loss(model, batch, dev, weight):
+def _anchor_chunk(head, h, h0):
+    lps = torch.log_softmax(head(h).float(), -1)
+    with torch.no_grad():
+        lp0 = torch.log_softmax(head(h0).float(), -1)
+    return (lp0.exp() * (lp0 - lps)).sum()
+
+
+def batch_loss(model, batch, dev, weight, anchor=0.0):
     inner, head = inner_and_head(model)
     L = max(len(b["ids"]) for b in batch)
     ids = torch.full((len(batch), L), 0, dtype=torch.long)
@@ -88,12 +100,22 @@ def batch_loss(model, batch, dev, weight):
             kl = kl + checkpoint(_kl_chunk, head, hs[c:c + CHUNK], tix[c:c + CHUNK], tlp[c:c + CHUNK], use_reentrant=False)
         n_kl = hs.shape[0]
     loss = (ce / max(1, n_ce) if n_ce else 0.0) + (weight * kl / max(1, n_kl) if n_kl else 0.0)
+    anc = [(i, b) for i, b in enumerate(batch) if b.get("anchor")]
+    if anchor > 0 and anc:
+        with torch.no_grad(), model.disable_adapter():
+            h0 = inner(input_ids=ids.to(dev), attention_mask=att.to(dev)).last_hidden_state
+        hs = torch.cat([h[i, b["p0"] - 1:b["p0"] - 1 + b["m"]] for i, b in anc])
+        h0s = torch.cat([h0[i, b["p0"] - 1:b["p0"] - 1 + b["m"]] for i, b in anc])
+        ak = 0.0
+        for c in range(0, hs.shape[0], CHUNK):
+            ak = ak + checkpoint(_anchor_chunk, head, hs[c:c + CHUNK], h0s[c:c + CHUNK], use_reentrant=False)
+        loss = loss + anchor * ak / hs.shape[0]
     return loss, n_ce, n_kl
 
 
 def run(task, run_dir, out_dir, mode="mix", think=True, epochs=1, lr=3e-4, seed=0, weight=0.5, rank=16,
         batch_size=12, token_budget=7000, soft_path=None, data_file=None, probe=0, limit=0, layers=None,
-        exclude_ids=None):
+        exclude_ids=None, anchor=0.0, anchor_sources=None, targets_file=None):
     from peft import LoraConfig, get_peft_model
     spec = task.spec
     t0 = time.time()
@@ -109,11 +131,16 @@ def run(task, run_dir, out_dir, mode="mix", think=True, epochs=1, lr=3e-4, seed=
     tok = load_tok(spec["student"])
     eot = end_text(tok)
     soft = torch.load(soft_path) if (soft_path and mode != "gold") else {}
-    ex, aligned = [], 0
+    over = {t["id"]: t["target"] for t in read_jsonl(targets_file)} if targets_file else {}
+    srcs = set(anchor_sources or [])
+    ex, aligned, replaced = [], 0, 0
     for r in rows:
         p = tok(task.prompt(tok, r, think), add_special_tokens=False).input_ids
-        a = tok(task.target(r, think) + eot, add_special_tokens=False).input_ids
-        e = {"ids": p + a, "p0": len(p), "m": len(a), "ce": mode != "soft"}
+        tgt = over.get(r["id"]) if think else None
+        replaced += tgt is not None
+        a = tok((tgt or task.target(r, think)) + eot, add_special_tokens=False).input_ids
+        e = {"ids": p + a, "p0": len(p), "m": len(a), "ce": mode != "soft",
+             "anchor": anchor > 0 and (not srcs or r.get("source") in srcs)}
         s = soft.get(r["id"])
         if s is not None and s["ids"] == a:
             e["soft"] = (s["topk_idx"], s["topk_logp"])
@@ -149,7 +176,8 @@ def run(task, run_dir, out_dir, mode="mix", think=True, epochs=1, lr=3e-4, seed=
     rng = random.Random(seed)
     log, step, tokens = [], 0, 0
     torch.cuda.reset_peak_memory_stats()
-    print(f"{len(ex)} examples ({aligned} with teacher labels), {len(batches)} batches, {total} steps, mode {mode}, "
+    print(f"{len(ex)} examples ({aligned} with teacher labels, {replaced} with replaced targets, "
+          f"{sum(e['anchor'] for e in ex)} anchored at {anchor}), {len(batches)} batches, {total} steps, mode {mode}, "
           f"think {think}", flush=True)
     with Timer() as t:
         for ep in range(epochs):
@@ -158,7 +186,7 @@ def run(task, run_dir, out_dir, mode="mix", think=True, epochs=1, lr=3e-4, seed=
             for b in bo:
                 batch = [ex[i] for i in batches[b]]
                 with torch.autocast("cuda", dtype=torch.bfloat16):
-                    loss, n_ce, n_kl = batch_loss(pm, batch, dev, weight if mode != "gold" else 0.0)
+                    loss, n_ce, n_kl = batch_loss(pm, batch, dev, weight if mode != "gold" else 0.0, anchor)
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(params, 1.0)
                 opt.step()
@@ -181,7 +209,9 @@ def run(task, run_dir, out_dir, mode="mix", think=True, epochs=1, lr=3e-4, seed=
                 kl_weight=weight if mode != "gold" else 0.0, rank=rank, alpha=2 * rank, train_seconds=round(t.s, 1),
                 tokens=tokens, tokens_per_s=round(tokens / max(t.s, 1e-9)),
                 trainable_params=sum(p.numel() for p in params), first_loss=log[0][1] if log else None,
-                final_loss=log[-1][1] if log else None, loss_log=log, peak_mib=peak_mib())
+                final_loss=log[-1][1] if log else None, loss_log=log, peak_mib=peak_mib(), anchor=anchor,
+                anchor_sources=sorted(srcs), anchored=sum(e["anchor"] for e in ex),
+                targets_file=os.path.basename(targets_file) if targets_file else None, replaced_targets=replaced)
     if probe:
         meta["probe"] = True
         meta["est_epoch_s"] = round(sum(len(e["ids"]) for e in ex) / max(1, meta["tokens_per_s"]))

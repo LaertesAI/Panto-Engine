@@ -37,6 +37,16 @@ def is_model_dir(path):
     return os.path.isfile(os.path.join(path, "config.json")) and not os.path.isfile(os.path.join(path, "adapter_config.json"))
 
 
+def scale_lora(m, scale):
+    """PANTO_LORA_SCALE: the LoRA update times scale, before merging. 0 is the base model, 1 the trained adapter."""
+    if scale == 1.0:
+        return
+    for mod in m.modules():
+        if isinstance(getattr(mod, "scaling", None), dict):
+            for k in mod.scaling:
+                mod.scaling[k] *= scale
+
+
 def load_student(model_id, adapter=None, dev=None, merge=True):
     """The student in bfloat16 on the GPU (float32 on the CPU), with an adapter merged into the weights."""
     from transformers import AutoModelForCausalLM
@@ -44,10 +54,14 @@ def load_student(model_id, adapter=None, dev=None, merge=True):
     dtype = torch.bfloat16 if dev == "cuda" else torch.float32
     if adapter and is_model_dir(adapter):                 # a merged model folder (panto edit): no adapter to apply
         model_id, adapter = adapter, None
+    if os.environ.get("PANTO_STUDENT_4BIT") == "1" and dev == "cuda" and not adapter:
+        # Reference runs only: a larger base model in 4 bit NF4, measured on the same test sets without an adapter.
+        return load_teacher(model_id, four_bit=True)
     m = AutoModelForCausalLM.from_pretrained(model_id, dtype=dtype, attn_implementation="sdpa").to(dev).eval()
     if adapter:
         from peft import PeftModel
         m = PeftModel.from_pretrained(m, adapter)
+        scale_lora(m, float(os.environ.get("PANTO_LORA_SCALE", "1")))
         if merge:
             m = m.merge_and_unload()
         m.eval()
@@ -68,7 +82,7 @@ def export_merged(model_id, adapter, out_dir):
     """Writes the student with the merged adapter as a plain model folder (safetensors plus tokenizer).
     The router loads this folder without peft."""
     m = load_student(model_id, adapter, dev="cpu")
-    m.save_pretrained(out_dir, safe_serialization=True)
+    m.to(torch.bfloat16).save_pretrained(out_dir, safe_serialization=True)      # 1 GB instead of 2
     load_tok(model_id).save_pretrained(out_dir)
     return out_dir
 
