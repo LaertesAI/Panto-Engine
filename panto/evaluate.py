@@ -13,7 +13,7 @@ import torch
 
 from .generate import batches_by_length, decode_batch, decode_one
 from .gpu import Timer, log_job, peak_mib, sync
-from .io import file_hash, now, read_jsonl, write_json, write_jsonl
+from .io import file_hash, now, read_json, read_jsonl, write_json, write_jsonl
 from .models import device, load_student, load_tok
 
 
@@ -38,6 +38,9 @@ def evaluate(task, run_dir, adapter, think=True, guard=False, sets=None, batch_s
         if sets and name not in sets:
             continue
         path = os.path.join(spec.path("data"), fname)
+        frozen = (read_json(os.path.join(spec.path("data"), "frozen.json")) or {}).get(name)
+        if frozen and frozen != file_hash(path):
+            raise SystemExit(f"test set {name} changed after it was frozen ({frozen} -> {file_hash(path)})")
         rows = read_jsonl(path)
         if limit:
             rows = rows[:limit]

@@ -4,12 +4,34 @@ decode_batch: rows of one batch padded on the left, one forward pass per new tok
 its answer is finished or when it writes an end token.
 decode_one: one request, with the time to the first token, the decode speed and the number of new tokens.
 """
+import os
 import time
 
 import torch
 
 from .gpu import sync
 from .models import end_ids
+
+
+def call_bias(tok):
+    """PANTO_CALL_BIAS b (native format only). The thought line "- tool: ..." holds the decision, so b is taken off
+    the token " none" right after "- tool:", and added to <tool_call> until the first call block starts. The model
+    then calls when its best tool name beats " none" by more than -b in log probability. r9-q3 answered
+    "none: a required argument is missing" on 561 official BFCL items (28.11.2026), most with every value present.
+    Returns (b, <tool_call> id, " none" id) or (0, None, None)."""
+    bias = float(os.environ.get("PANTO_CALL_BIAS", "0"))
+    call_id = tok.convert_tokens_to_ids("<tool_call>")
+    none_ids = tok(" none", add_special_tokens=False).input_ids
+    if not bias or call_id is None or call_id == tok.unk_token_id or len(none_ids) != 1:
+        return 0.0, None, None
+    return bias, call_id, none_ids[0]
+
+
+def apply_call_bias(text, logits, bias, call_id, none_id):
+    if text.endswith("- tool:"):
+        logits[none_id] -= bias
+    if "<tool_call>" not in text:
+        logits[call_id] += bias
 
 
 @torch.no_grad()
@@ -26,6 +48,7 @@ def decode_batch(model, tok, prompts, task, think=True, guards=None, max_new=160
     inp, att = inp.to(dev), att.to(dev)
     pos = (att.cumsum(-1) - 1).clamp(min=0)
     ends = set(end_ids(tok))
+    bias, call_id, none_id = call_bias(tok)
     out = model(input_ids=inp, attention_mask=att, position_ids=pos, use_cache=True, logits_to_keep=1)
     cache, logits = out.past_key_values, out.logits[:, -1].float()
     gen = [[] for _ in range(B)]
@@ -41,6 +64,8 @@ def decode_batch(model, tok, prompts, task, think=True, guards=None, max_new=160
                 continue
             if guards is not None and guards[b] is not None:
                 guards[b].filter(texts[b], logits[b])
+            if bias:
+                apply_call_bias(texts[b], logits[b], bias, call_id, none_id)
             t = int(logits[b].argmax())
             if t in ends:
                 done[b], ended[b] = True, True

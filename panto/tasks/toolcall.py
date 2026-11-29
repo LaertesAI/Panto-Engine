@@ -35,16 +35,107 @@ SYSTEM_NOTHINK = SYSTEM.replace(
     "the arguments you fill. Then write exactly one JSON object.", "Write exactly one JSON object and nothing else.")
 
 
+# Native format for Qwen3 bases (task.json "format": "qwen3_native"): the Qwen3 chat template with tools=[...],
+# the Nostos header in the system prompt, the request as the user message. The answer keeps the 3 thought bullets,
+# then one <tool_call> block per call (several for parallel calls) or a line "none: <reason>" without any block.
+SYSTEM_NATIVE = (
+    "You are Nostos, the tool caller of Laertes. You get the host you run in, its memory, the installed plugins, the "
+    "tools and one request. You never answer the request yourself.\n"
+    "First write at most 3 short bullets inside <think></think>: the host and whether it has memory, the tools you "
+    "pick, the arguments you fill. Then write one <tool_call> block per call, with only the arguments the request "
+    "states, formatted as the parameter descriptions demand. If no listed tool fits or a required argument is missing, "
+    "write no block and one line \"none: <reason>\".\n"
+    "Memory (memory_go, memory_note, memory_map) exists only when the host is penelope. Outside penelope a request "
+    "for memory gets no call. The tool plugins lists the installed plugins on every host.")
+
+
+def native_tools(schemas):
+    return [{"type": "function", "function": {"name": s["name"], "description": s["description"],
+                                              "parameters": s["inputSchema"]}} for s in schemas]
+
+
+def native_system(host, plugins):
+    mem = "yes" if HOST_MEMORY.get(host, False) else "no"
+    return f"{SYSTEM_NATIVE}\n\nHost: {host}\nMemory: {mem}\nPlugins: {', '.join(plugins or []) or 'none'}"
+
+
+def gold_calls(row):
+    """The calls of a row: row["gold_calls"] for parallel rows, else the one gold call, [] for gold null."""
+    if row.get("gold_calls"):
+        return row["gold_calls"]
+    return [] if row["gold"]["name"] is None else [row["gold"]]
+
+
+def target_native(row, think=True):
+    calls = gold_calls(row)
+    head = ""
+    if think:
+        host = row["host"]
+        lines = [f"- host: {host}, memory {'yes' if HOST_MEMORY.get(host, False) else 'no'}"]
+        if calls:
+            lines.append("- tool: " + ", ".join(c["name"] for c in calls))
+            lines.append("- args: " + "; ".join(", ".join(c.get("arguments", {})) or "none" for c in calls))
+        else:
+            lines.append(f"- tool: none, {null_reason(row)}")
+        head = "<think>\n" + "\n".join(lines) + "\n</think>\n\n"
+    if not calls:
+        return head + f"none: {null_reason(row)}"
+    return head + "\n".join("<tool_call>\n" + json.dumps(c, ensure_ascii=False) + "\n</tool_call>" for c in calls)
+
+
+def null_reason(row):
+    return {"no_memory": "memory needs penelope", "missing_info": "a required argument is missing"}.get(
+        row.get("kind"), "no listed tool fits")
+
+
+def parse_native(text):
+    """All <tool_call> blocks after the thought. Returns (calls or None, strict_ok); [] for an answer "none: ...".
+    None when the answer holds neither a block nor a none line."""
+    import re
+    _, rest = split_output(text)
+    blocks = re.findall(r"<tool_call>\s*(.*?)\s*</tool_call>", rest, re.DOTALL)
+    if not blocks:
+        return ([], True) if rest.lstrip().lower().startswith("none") else (None, False)
+    calls, strict = [], True
+    for b in blocks:
+        try:
+            c = norm_call(json.loads(b))
+        except Exception:
+            c = None
+        if c is None or c["name"] is None:
+            strict = False
+            continue
+        calls.append(c)
+    return calls, strict and bool(calls)
+
+
+def native_as_call(text):
+    """The native answer as one call in the classic form, for the scoring of single-call rows."""
+    calls, strict = parse_native(text)
+    if calls is None:
+        return None, False
+    if not calls:
+        return {"name": None}, strict
+    return calls[0], strict and len(calls) == 1
+
+
 # ---------------- prompt and target ----------------
 def tool_line(schema):
     return json.dumps({"name": schema["name"], "description": schema["description"],
                        "parameters": schema["inputSchema"]}, ensure_ascii=False)
 
 
+def schemas_of(row, catalog):
+    """The schemas of a row: inline in row["schemas"] (external data sets), else from the catalog by name."""
+    if row.get("schemas"):
+        return row["schemas"]
+    return [catalog[n] for n in row["tools"]]
+
+
 def user_text(row, catalog):
     mem = "yes" if HOST_MEMORY.get(row["host"], False) else "no"
     plugins = ", ".join(row.get("plugins") or []) or "none"
-    tools = "\n".join(tool_line(catalog[n]) for n in row["tools"])
+    tools = "\n".join(tool_line(s) for s in schemas_of(row, catalog))
     return f"Host: {row['host']}\nMemory: {mem}\nPlugins: {plugins}\nTools:\n{tools}\n\nRequest: {row['request']}"
 
 
@@ -58,7 +149,8 @@ def think_text(row):
     lines = [f"- host: {host}, memory {'yes' if HOST_MEMORY.get(host, False) else 'no'}"]
     name = row["gold"]["name"]
     if name is None:
-        why = "memory needs penelope" if row.get("kind") == "no_memory" else "no listed tool fits"
+        why = {"no_memory": "memory needs penelope", "missing_info": "a required argument is missing"}.get(
+            row.get("kind"), "no listed tool fits")
         lines.append(f"- tool: none, {why}")
     else:
         lines.append(f"- tool: {name}")
@@ -139,10 +231,55 @@ def same_call(a, b):
 
 
 # ---------------- scoring ----------------
-def score_row(row, output):
-    """Measures of one answer. call_ok is the main measure: the whole call equals the gold call (strict JSON)."""
+def _loose(v):
+    if isinstance(v, str):
+        return "".join(c for c in v.lower() if c not in " ,./-_*^'\"")
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, (int, float)):
+        return float(v)
+    if isinstance(v, list):
+        return [_loose(x) for x in v]
+    if isinstance(v, dict):
+        return {k: _loose(x) for k, x in v.items()}
+    return v
+
+
+def accepted(call, accept):
+    """Check of the Berkeley Function Calling Leaderboard (AST category): the name matches, every given argument is
+    one of the allowed values (strings without case and punctuation, 5 equals 5.0), an argument may be left out only
+    when "" is allowed, and no argument outside the answer key appears."""
+    if call is None or call.get("name") != accept["name"]:
+        return False
+    args, allow = call.get("arguments", {}), accept["args"]
+    if any(k not in allow for k in args):
+        return False
+    for k, opts in allow.items():
+        if k not in args:
+            if "" not in opts:
+                return False
+            continue
+        if not any(_loose(args[k]) == _loose(o) for o in opts if o != ""):
+            return False
+    return True
+
+
+def score_row(row, output, native=False):
+    """Measures of one answer. call_ok is the main measure: the whole call equals the gold call (strict JSON).
+    A row with "accept" (answer key of an external benchmark) is checked with accepted() instead.
+    native: the answer is in the Qwen3 native format (parse_native), scored by its first call."""
     gold = norm_call(row["gold"])
-    call, strict = parse_call(output)
+    call, strict = native_as_call(output) if native else parse_call(output)
+    if row.get("accept"):
+        s = {"valid_json": call is not None and strict}
+        s["name_ok"] = call is not None and call["name"] == row["accept"]["name"]
+        s["call_ok"] = s["valid_json"] and accepted(call, row["accept"])
+        thought, _ = split_output(output)
+        s["host_ok"] = None
+        s["listed"] = call is None or call["name"] is None or call["name"] in row["tools"]
+        s["category"] = "right" if s["call_ok"] else category({"name": row["accept"]["name"], "arguments": {}}, call,
+                                                              dict(s, args_missing=[], args_extra=[]))
+        return s
     thought, _ = split_output(output)
     s = {"valid_json": call is not None and strict}
     s["name_ok"] = call is not None and call["name"] == gold["name"]
@@ -196,6 +333,7 @@ SUBSETS = {
     "call": lambda r: r["gold"]["name"] is not None,
     "none_fits": lambda r: r.get("kind") == "null",
     "no_memory": lambda r: r.get("kind") == "no_memory",
+    "missing_info": lambda r: r.get("kind") == "missing_info",
     "plugins": lambda r: r.get("kind") == "plugins",
     "held_out": lambda r: bool(r.get("held_out")),
     "host_penelope": lambda r: r["host"] == "penelope",
@@ -204,6 +342,9 @@ SUBSETS = {
     "lang_de": lambda r: r.get("lang") == "de",
     "lang_en": lambda r: r.get("lang") == "en",
 }
+for _src in ("simple", "multiple", "irrelevance", "live_simple", "live_multiple", "live_irrelevance",
+             "cannot_answer", "request_for_info", "tool_call"):
+    SUBSETS["src_" + _src] = (lambda name: lambda r: r.get("source") == name)(_src)
 
 
 def aggregate(rows, scores):
@@ -311,6 +452,7 @@ class ToolCallTask:
     def __init__(self, spec):
         self.spec = spec
         self.catalog = {}
+        self.native = spec.get("format") == "qwen3_native"
 
     # data
     def build(self, split, **kw):
@@ -322,6 +464,11 @@ class ToolCallTask:
 
     # prompts
     def prompt(self, tok, row, think=True):
+        if self.native:
+            msgs = [{"role": "system", "content": native_system(row["host"], row.get("plugins"))},
+                    {"role": "user", "content": row["request"]}]
+            return tok.apply_chat_template(msgs, tools=native_tools(schemas_of(row, self.catalog)), tokenize=False,
+                                           add_generation_prompt=True)
         return tok.apply_chat_template(messages(row, self.catalog, think), tokenize=False, add_generation_prompt=True)
 
     def teacher_prompt(self, tok, row, think=True):
@@ -333,18 +480,20 @@ class ToolCallTask:
         return tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
 
     def target(self, row, think=True):
-        return target(row, think)
+        return target_native(row, think) if self.native else target(row, think)
 
     # decoding
     def guard(self, tok, row, think=True):
-        return NameGuard(tok, row["tools"], think)
+        return None if self.native else NameGuard(tok, row["tools"], think)
 
     def finished(self, text, think=True):
+        if self.native:
+            return False                                 # several blocks possible: the end token stops the answer
         return json_closed_after_think(text, think)
 
     # scoring
     def score(self, row, output):
-        return score_row(row, output)
+        return score_row(row, output, native=self.native)
 
     def aggregate(self, rows, scores):
         return aggregate(rows, scores)

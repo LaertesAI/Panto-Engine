@@ -31,6 +31,12 @@ def load(task_json):
     spec = TaskSpec(json.load(open(task_json, encoding="utf-8")))
     spec["dir"] = os.path.dirname(task_json)
     spec.setdefault("teacher_4bit", True)
+    # A GPU server overrides models without editing task.json: PANTO_STUDENT, PANTO_TEACHER, PANTO_TEACHER_4BIT=0|1
+    for env, key in (("PANTO_STUDENT", "student"), ("PANTO_TEACHER", "teacher")):
+        if os.environ.get(env):
+            spec[key] = os.environ[env]
+    if os.environ.get("PANTO_TEACHER_4BIT") in ("0", "1"):
+        spec["teacher_4bit"] = os.environ["PANTO_TEACHER_4BIT"] == "1"
     spec.setdefault("runs", "runs")
     spec.setdefault("data", "data")
     spec.setdefault("cache", f"~/.cache/laertes/panto/{spec['name']}")

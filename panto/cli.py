@@ -23,7 +23,7 @@ import sys
 import time
 
 from . import task as task_mod
-from .io import now, read_json, read_jsonl, write_json, write_jsonl
+from .io import file_hash, now, read_json, read_jsonl, write_json, write_jsonl
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -69,17 +69,27 @@ def _think(t, rid, a):
 def cmd_data(t, a):
     spec = t.spec
     if a.split == "test":
+        only = set(a.only.split(",")) if a.only else None
+        if a.force and not only:
+            sys.exit("--force needs --only NAME: a frozen test set is never rewritten by accident")
+        frozen_path = os.path.join(spec.path("data"), "frozen.json")
+        frozen = read_json(frozen_path, {})
         for name, fname in spec["test_sets"].items():
             path = os.path.join(spec.path("data"), fname)
+            if only and name not in only:
+                continue
             if os.path.exists(path) and not a.force:
                 print(f"{fname} exists, a test set is written once")
+                frozen.setdefault(name, file_hash(path))
                 continue
             rows = t.build("test", name=name)
             if rows is None:
                 print(f"{name}: kept as it is (built elsewhere)")
                 continue
             write_jsonl(path, rows)
-            print(f"{name}: {len(rows)} rows -> {fname}")
+            frozen[name] = file_hash(path)
+            print(f"{name}: {len(rows)} rows -> {fname}, hash {frozen[name]}")
+        write_json(frozen_path, frozen)
     else:
         rows = t.build("train", seed=a.seed)
         path = os.path.join(spec.path("data"), spec.get("candidates_file", "candidates.jsonl"))
@@ -100,11 +110,19 @@ def cmd_filter(t, a):
     print(json.dumps({"kept": len(kept), "dropped": drop}, ensure_ascii=False))
 
 
+def cmd_selfgen(t, a):
+    from . import selfgen
+    _gpu()
+    selfgen.run(t, os.path.join(t.spec.path("data"), a.out), think=a.think is not False, limit=a.limit,
+                batch_size=a.batch_size, token_budget=a.token_budget, sources=[x for x in a.sources.split(",") if x])
+
+
 def cmd_teach(t, a):
     from . import teach
     rd = _run_dir(t, a.run)
     _gpu()
-    teach.run(t, rd, os.path.join(_cache(t, a.run), "teacher_soft.pt"), think=a.think is not False, limit=a.limit)
+    teach.run(t, rd, os.path.join(_cache(t, a.run), "teacher_soft.pt"), think=a.think is not False, limit=a.limit,
+              batch_size=a.batch_size, token_budget=a.token_budget)
 
 
 def cmd_train(t, a):
@@ -116,7 +134,10 @@ def cmd_train(t, a):
     _gpu()
     train.run(t, rd, os.path.join(_cache(t, a.run), "adapter"), mode=a.mode, think=a.think is not False,
               epochs=a.epochs, lr=a.lr, seed=a.seed, weight=a.weight, rank=a.rank, soft_path=soft, probe=a.probe,
-              limit=a.limit)
+              limit=a.limit, batch_size=a.batch_size, token_budget=a.token_budget, anchor=a.anchor,
+              anchor_sources=[x for x in a.anchor_sources.split(",") if x],
+              targets_file=os.path.join(t.spec.path("data"), a.targets) if a.targets else None,
+              data_file=os.path.join(t.spec.path("data"), a.data) if a.data else None)
 
 
 def cmd_eval(t, a):
@@ -124,7 +145,8 @@ def cmd_eval(t, a):
     rd = _run_dir(t, a.run)
     _gpu()
     sets = a.sets.split(",") if a.sets else None
-    evaluate(t, rd, _adapter(t, a.run), think=_think(t, a.run, a), guard=a.guard, sets=sets, limit=a.limit)
+    evaluate(t, rd, _adapter(t, a.run), think=_think(t, a.run, a), guard=a.guard, sets=sets, limit=a.limit,
+             batch_size=a.batch_size, token_budget=a.token_budget)
 
 
 def cmd_bench(t, a):
@@ -160,12 +182,13 @@ def cmd_loop(t, a):
     soft = os.path.join(cache, "teacher_soft.pt")
     _gpu()
     if a.mode != "gold" and not os.path.exists(soft):
-        teach.run(t, rd, soft, think=think)
+        teach.run(t, rd, soft, think=think, batch_size=max(8, a.batch_size // 2), token_budget=2 * a.token_budget)
         import torch
         torch.cuda.empty_cache()
     _gpu()
     train.run(t, rd, os.path.join(cache, "adapter"), mode=a.mode, think=think, epochs=a.epochs, lr=a.lr,
-              seed=a.seed, weight=a.weight, rank=a.rank, soft_path=soft)
+              seed=a.seed, weight=a.weight, rank=a.rank, soft_path=soft, batch_size=a.batch_size,
+              token_budget=a.token_budget)
     import gc
     import torch
     gc.collect()
@@ -174,7 +197,8 @@ def cmd_loop(t, a):
     from .evaluate import _load
     tok, model, _ = _load(t.spec, os.path.join(cache, "adapter"))
     for guard in (False, True):
-        evaluate(t, rd, os.path.join(cache, "adapter"), think=think, guard=guard, model=model, tok=tok)
+        evaluate(t, rd, os.path.join(cache, "adapter"), think=think, guard=guard, model=model, tok=tok,
+                 batch_size=a.eval_batch)
     bench(t, rd, os.path.join(cache, "adapter"), think=think, guard=True, model=model, tok=tok)
     for name in t.spec["test_sets"]:
         print(critique(t, rd, name + "_guard"))
@@ -237,19 +261,37 @@ def main(argv=None):
     trainargs = lambda p: (p.add_argument("--mode", default="mix", choices=["gold", "soft", "mix"]),
                            p.add_argument("--epochs", type=int, default=1), p.add_argument("--lr", type=float, default=3e-4),
                            p.add_argument("--seed", type=int, default=0), p.add_argument("--weight", type=float, default=0.5),
-                           p.add_argument("--rank", type=int, default=16))
+                           p.add_argument("--rank", type=int, default=16),
+                           p.add_argument("--batch-size", type=int, default=12),
+                           p.add_argument("--token-budget", type=int, default=7000),
+                           p.add_argument("--eval-batch", type=int, default=16),
+                           p.add_argument("--anchor", type=float, default=0.0,
+                                          help="weight of KL(base || student) at the target tokens, 0 = off"),
+                           p.add_argument("--anchor-sources", default="", help="sources that get the anchor, all if empty"),
+                           p.add_argument("--targets", default="", help="jsonl in data/ that replaces targets (selfgen)"),
+                           p.add_argument("--data", default="", help="training jsonl in data/ in place of train_file (arms)"))
     p = add("data")
     p.add_argument("--split", choices=["test", "train"], required=True)
     p.add_argument("--seed", type=int, default=1)
     p.add_argument("--force", action="store_true")
+    p.add_argument("--only", default="", help="names of test sets, comma separated")
     add("filter")
-    add("teach", run, think, limit)
+    p = add("teach", run, think, limit)
+    p.add_argument("--batch-size", type=int, default=8)
+    p.add_argument("--token-budget", type=int, default=12000)
+    p = add("selfgen", think, limit)
+    p.add_argument("--out", default="selfgen.jsonl", help="file in data/ for panto train --targets")
+    p.add_argument("--sources", default="", help="only training rows of these sources, all if empty")
+    p.add_argument("--batch-size", type=int, default=8)
+    p.add_argument("--token-budget", type=int, default=6000)
     p = add("train", run, think, limit, trainargs)
     p.add_argument("--soft-from", default=None)
     p.add_argument("--probe", type=int, default=0)
     p = add("eval", run, think, limit)
     p.add_argument("--guard", action="store_true")
     p.add_argument("--sets", default="")
+    p.add_argument("--batch-size", type=int, default=16)
+    p.add_argument("--token-budget", type=int, default=16000, help="Qwen3-0.6B needs about 4000 on 2.4 GB free")
     p = add("bench", run, think)
     p.add_argument("--device", default="cuda", choices=["cuda", "cpu"])
     p.add_argument("--n", type=int, default=40)
