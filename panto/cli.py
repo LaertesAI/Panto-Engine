@@ -252,8 +252,10 @@ def cmd_export(t, a):
 def cmd_scan(t, a):
     from . import scan
     rd = _run_dir(t, a.run)
-    _gpu()
-    scan.run(t, rd, _adapter(t, a.run), samples=a.samples, think=_think(t, a.run, a))
+    if a.device != "cpu":
+        _gpu()
+    scan.run(t, rd, _adapter(t, a.run), samples=a.samples, think=_think(t, a.run, a), batch_size=a.batch_size,
+             dev=a.device)
 
 
 def cmd_edit(t, a):
@@ -270,7 +272,8 @@ def cmd_edit(t, a):
     new_dir = _run_dir(t, new)
     _gpu()
     info = edit.run(t, a.task, parent_dir, a.run, scan_dir, a.plan, new_dir, new, _adapter(t, a.run), _cache(t, new),
-                    think=_think(t, a.run, a), guard=not a.no_guard, top=a.top, rounds=a.rounds)
+                    think=_think(t, a.run, a), guard=not a.no_guard, top=a.top, rounds=a.rounds,
+                    batch_size=a.batch_size, token_budget=a.token_budget)
     print(f"{a.plan}: dev call_ok {info['parent_dev']:.2f} -> {info['final_dev']:.2f} points, run {new}")
     for c in info["checks"]:
         print(f"  check {c['status']}: {c['rule']}")
@@ -368,12 +371,17 @@ def main(argv=None):
     p.add_argument("--out", required=True)
     p = add("scan", run, think)
     p.add_argument("--samples", type=int, default=100)
+    p.add_argument("--batch-size", type=int, default=4)
+    p.add_argument("--device", default="cuda", choices=["cuda", "cpu"],
+                   help="cpu when weights and gradients do not fit next to the desktop (Qwen3-0.6B on 6 GB)")
     p = add("edit", run, think)
     p.add_argument("--scan", default="", help="run id whose scan to use (default: --run)")
     p.add_argument("--plan", choices=["laser", "spectrum"], required=True)
     p.add_argument("--new", default="", help="id of the new run (default: RUN-PLAN)")
     p.add_argument("--top", type=int, default=12)
     p.add_argument("--rounds", type=int, default=3)
+    p.add_argument("--batch-size", type=int, default=16, help="dev decoding batch")
+    p.add_argument("--token-budget", type=int, default=16000, help="Qwen3-0.6B needs about 4000 on 2.4 GB free")
     p.add_argument("--no-guard", action="store_true")
     add("runs")
     sub.add_parser("selftest")

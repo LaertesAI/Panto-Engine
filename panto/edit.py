@@ -126,7 +126,7 @@ def commands(task_arg, parent, new, sets):
 
 
 def run(task, task_arg, run_dir, parent, scan_dir, plan, new_dir, new_run, adapter, cache_dir, think=True,
-        guard=True, top=12, rounds=3):
+        guard=True, top=12, rounds=3, batch_size=16, token_budget=16000):
     """Runs a plan and writes edit.json into new_dir."""
     from .dev import dev_path
     from .evaluate import dev_score
@@ -152,7 +152,7 @@ def run(task, task_arg, run_dir, parent, scan_dir, plan, new_dir, new_run, adapt
         model = load_student(spec["student"], adapter)
         for p in model.parameters():
             p.requires_grad_(False)
-        res = run_laser(model, scan, protect, lambda m: pct(dev_score(task, m, tok, rows, think, guard)),
+        res = run_laser(model, scan, protect, lambda m: pct(dev_score(task, m, tok, rows, think, guard, batch_size, token_budget)),
                         top=top, rounds=rounds)
         out = os.path.join(cache_dir, "model")
         model.save_pretrained(out, safe_serialization=True)
@@ -183,7 +183,7 @@ def run(task, task_arg, run_dir, parent, scan_dir, plan, new_dir, new_run, adapt
         scores = []
         for ad in (adapter, os.path.join(cache_dir, "adapter")):
             m = load_student(spec["student"], ad)
-            scores.append(pct(dev_score(task, m, tok, rows, think, guard)))
+            scores.append(pct(dev_score(task, m, tok, rows, think, guard, batch_size, token_budget)))
             del m
             gc.collect()
             torch.cuda.empty_cache()

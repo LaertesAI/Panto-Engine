@@ -95,7 +95,7 @@ def _examples(task, tok, rows, think):
     return ex
 
 
-def run(task, run_dir, adapter, samples=100, think=True, batch_size=4):
+def run(task, run_dir, adapter, samples=100, think=True, batch_size=4, dev=None):
     from .dev import dev_path
     from .gpu import log_job, peak_mib
     from .train import batch_loss
@@ -106,7 +106,7 @@ def run(task, run_dir, adapter, samples=100, think=True, batch_size=4):
         raise SystemExit(f"{path} is missing: run panto data TASK --split dev first")
     rows = read_jsonl(path)[:samples]
     tok = load_tok(spec["student"])
-    model = load_student(spec["student"], adapter)
+    model = load_student(spec["student"], adapter, dev=dev)
     dev = next(model.parameters()).device
     for p in model.parameters():
         p.requires_grad_(True)
