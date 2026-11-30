@@ -91,6 +91,8 @@ panto runs ../models/nostos/v2
 - `train`: LoRA on the night base. Dream rows train through the KL anchor alone, which pulls toward the last released model.
 - `morning`: gate on the frozen test sets. A released adapter is merged into the next night base.
 
+Idle mode: `scripts/dream_idle.sh start|stop` lets the cycle run while the PC is on and nobody uses it. hypridle calls `start` after 20 minutes without input and `stop` on the next input. Each step then finishes its batch, saves (generation per batch, training with LoRA and optimizer state, morning per test set) and exits with code 75. The next idle period continues at the same place. Settings live in `~/.config/laertes/dream.env`; without that file nothing starts.
+
 `scripts/night.sh TASK NIGHTS [options]` runs each step in its own systemd user unit behind the GPU lock. The train unit has `InaccessiblePaths` on every test set file, so it cannot read them.
 
 ## Models and hardware, in order

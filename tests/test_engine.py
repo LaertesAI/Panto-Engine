@@ -328,5 +328,100 @@ class Layers(unittest.TestCase):
         self.assertAlmostEqual(float(l2), 2 * float(l1), places=4)
 
 
+class Idle(unittest.TestCase):
+    """Pause and resume for panto sleep in idle mode (30.11.2026)."""
+
+    def tearDown(self):
+        from panto import pause
+        pause._stop = False
+
+    def _task(self, d):
+        from panto.task import TaskSpec
+
+        class T:
+            spec = TaskSpec(name="t", dir=d, runs="runs", cache="cache", data="data", test_sets={})
+
+            def prompt(self, tok, r, think):
+                return r["id"]
+        return T()
+
+    def test_generate_resumes_after_pause(self):
+        import tempfile
+        import torch
+        import panto.generate as G
+        from panto import pause, sleep
+
+        class Tok:
+            def __call__(self, text, add_special_tokens=False):
+                return type("E", (), {"input_ids": [1] * len(text)})()
+
+        calls = []
+
+        def fake_decode(model, tok, prompts, task, think, guards, max_new, temperature=0.0, gen=None):
+            calls.append(list(prompts))
+            if len(calls) == 1:
+                pause._stop = True                    # the signal arrives during the first batch
+            return [{"output": p + "!"} for p in prompts]
+
+        old = G.decode_batch
+        G.decode_batch = fake_decode
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                task, rows = self._task(d), [{"id": f"r{i}"} for i in range(4)]
+                part = os.path.join(d, "p.jsonl")
+                with self.assertRaises(SystemExit) as e:
+                    sleep._generate(task, torch.nn.Linear(1, 1), Tok(), rows, True, 1, 0.0, 2, 4, 8, 0, part)
+                self.assertEqual(e.exception.code, pause.PAUSED)
+                pause._stop = False
+                out = sleep._generate(task, torch.nn.Linear(1, 1), Tok(), rows, True, 1, 0.0, 2, 4, 8, 0, part)
+        finally:
+            G.decode_batch = old
+        self.assertEqual(out, [[f"r{i}!"] for i in range(4)])
+        self.assertEqual(sum(len(c) for c in calls), 4)    # every row decoded once over both calls
+
+    def test_pending_order(self):
+        import tempfile
+        from panto import sleep
+        with tempfile.TemporaryDirectory() as d:
+            task = self._task(d)
+            ad = os.path.join(d, "cache", "x", "adapter")
+            self.assertEqual(sleep.pending(task, 1, ad), "prepare")
+            open(os.path.join(sleep.night_dir(task, 1), "prepare.json"), "w").write("{}")
+            self.assertEqual(sleep.pending(task, 1, ad), "train")
+            os.makedirs(ad)
+            open(os.path.join(ad, "adapter_config.json"), "w").write("{}")
+            self.assertEqual(sleep.pending(task, 1, ad), "morning")
+            open(os.path.join(sleep.night_dir(task, 1), "gate.json"), "w").write("{}")
+            self.assertEqual(sleep.pending(task, 1, ad), "done")
+
+    def test_ckpt_round_trip(self):
+        import tempfile
+        import torch
+        from peft import LoraConfig, get_peft_model, set_peft_model_state_dict
+        from transformers import Qwen2Config, Qwen2ForCausalLM
+        from panto.train import _save_ckpt
+        torch.manual_seed(0)
+        cfg = Qwen2Config(vocab_size=64, hidden_size=32, intermediate_size=64, num_hidden_layers=1, num_attention_heads=4,
+                          num_key_value_heads=2, max_position_embeddings=64)
+        pm = get_peft_model(Qwen2ForCausalLM(cfg), LoraConfig(r=4, lora_alpha=8, target_modules=["q_proj"]))
+        params = [p for p in pm.parameters() if p.requires_grad]
+        opt = torch.optim.AdamW(params, lr=1e-2)
+        sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda s: 1.0)
+        pm(torch.arange(1, 9).unsqueeze(0)).logits.sum().backward()
+        opt.step()
+        with tempfile.TemporaryDirectory() as d:
+            ck = os.path.join(d, "ckpt.pt")
+            _save_ckpt(ck, pm, opt, sched, 7, 99, [(0, 1.0)], 12.5, [1, 2])
+            c = torch.load(ck, weights_only=False)
+        want = {n: p.detach().clone() for n, p in pm.named_parameters() if "lora_" in n}
+        for p in params:
+            p.data.zero_()
+        set_peft_model_state_dict(pm, c["lora"])
+        for n, p in pm.named_parameters():
+            if "lora_" in n:
+                self.assertTrue(torch.equal(p, want[n]), n)
+        self.assertEqual((c["step"], c["tokens"], c["sig"]), (7, 99, [1, 2]))
+
+
 if __name__ == "__main__":
     unittest.main()

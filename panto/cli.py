@@ -154,7 +154,9 @@ def cmd_train(t, a):
 
 def cmd_sleep(t, a):
     from . import sleep
+    from . import pause
     sleep.TAG = a.tag
+    pause.install()
     if a.step == "init":
         return sleep.init(t, a.base or t.spec["student"])
     st = sleep.load_state(t)
@@ -164,7 +166,11 @@ def cmd_sleep(t, a):
             print(h)
         return
     n = a.night or st["night"] + 1
-    adapter = os.path.join(_cache(t, f"{a.tag}-n{n}"), "adapter")
+    adapter = os.path.join(t.spec.path("cache"), f"{a.tag}-n{n}", "adapter")
+    if a.step == "pending":
+        print(n, sleep.pending(t, n, adapter))
+        return
+    os.makedirs(os.path.dirname(adapter), exist_ok=True)
     think = a.think is not False
     steps = ["prepare", "train", "morning"] if a.step == "all" else [a.step]
     _gpu()
@@ -337,7 +343,7 @@ def main(argv=None):
     p.add_argument("--soft-from", default=None)
     p.add_argument("--probe", type=int, default=0)
     p = add("sleep", think, limit)
-    p.add_argument("--step", default="all", choices=["init", "prepare", "train", "morning", "all", "status"])
+    p.add_argument("--step", default="all", choices=["init", "prepare", "train", "morning", "all", "status", "pending"])
     p.add_argument("--tag", default="sleep", help="name of the cycle, one per seed")
     p.add_argument("--base", default="", help="init: model folder the cycle starts from")
     p.add_argument("--night", type=int, default=0, help="night number, default: last finished night + 1")
