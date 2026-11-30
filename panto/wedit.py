@@ -149,12 +149,12 @@ def value(model, exs, dev, layer, per_row=False, steps=25, lr=0.1, clamp=1.0, wd
     opt, ref, out_ref, hist = None, [], [], []
     for step in range(steps):
         tot, n = 0.0, 0
-        if opt is not None:
-            opt.zero_grad()
+        d.grad = None
         for b, lg, pr in _decision_logits_with(model, exs, dev, layer, d, batch_size, token_budget):
             gold = torch.tensor([e["gold"] for e in b], device=lg.device)
             loss = torch.nn.functional.cross_entropy(lg, gold, reduction="sum") / len(exs)
-            loss.backward()
+            g, = torch.autograd.grad(loss, [d])            # no .grad on other parameters (LoRA during training)
+            d.grad = g if d.grad is None else d.grad + g
             tot += float(loss.detach()) * len(exs)
             n += len(b)
             if step == 0:
@@ -162,10 +162,8 @@ def value(model, exs, dev, layer, per_row=False, steps=25, lr=0.1, clamp=1.0, wd
                 out_ref.append(pr.out_norm[layer])
         if step == 0:
             ref, out_ref = sum(ref) / len(ref), sum(out_ref) / len(out_ref)
-            g = d.grad.clone()
             opt = torch.optim.Adam([d], lr=lr * ref)
-            d.grad = g
-        (wd * d.pow(2).sum(-1).mean() / ref ** 2).backward()
+        d.grad = d.grad + torch.autograd.grad(wd * d.pow(2).sum(-1).mean() / ref ** 2, [d])[0]
         opt.step()
         with torch.no_grad():
             lim = clamp * ref

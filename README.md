@@ -89,6 +89,15 @@ checks a line and appends it. Ops: `delta` (a `deltas.pt` of `panto edit`), `ran
 Base weights stay frozen for the optimizer; their changes are kept as float32 deltas and saved as `base_edits.pt`
 next to the adapter, and `load_student` applies that file before the adapter. The KL anchor sees the edited base.
 
+`panto train --auto-edit N` closes the loop without a person. Every N steps, 64 check rows and 64 control rows are
+drawn from the training rows (never a dev or test id). Check rows whose argmax at `- tool:` misses the gold token
+are the errors. Attribution patching on them gives the top `--auto-k` neurons (default 32). `--auto-plan`
+(`rows`, `rome` or `steer`) builds the change, sized by a line search on the check rows. The change goes in
+through the live edit hook. It stays when the check errors fall and the control accuracy falls by at most 1
+point; otherwise the exact bits come back. Each try is a line in `runs/RUN/auto_edits.jsonl`, and a kept edit
+has the id `auto-STEP`. `rows` takes one gradient step on the `down_proj` columns of the top neurons, and nothing
+else moves.
+
 Both plans print the `panto eval` and `panto compare` commands for the parent and the new run on every frozen set.
 `edit.json` holds every tried and applied change and four abort checks. Any one of them rejects the edit.
 

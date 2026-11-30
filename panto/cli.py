@@ -164,7 +164,9 @@ def cmd_train(t, a):
               anchor_sources=[x for x in a.anchor_sources.split(",") if x],
               targets_file=os.path.join(t.spec.path("data"), a.targets) if a.targets else None,
               data_file=os.path.join(t.spec.path("data"), a.data) if a.data else None,
-              exclude_ids=_exclude(t, a))
+              exclude_ids=_exclude(t, a),
+              auto=dict(every=a.auto_edit, plan=a.auto_plan, k=a.auto_k, n_rows=a.auto_rows, seed=a.seed)
+              if a.auto_edit else None)
 
 
 def cmd_eval(t, a):
@@ -363,7 +365,12 @@ def main(argv=None):
                            p.add_argument("--anchor-sources", default="", help="sources that get the anchor, all if empty"),
                            p.add_argument("--targets", default="", help="jsonl in data/ that replaces targets (selfgen)"),
                            p.add_argument("--data", default="", help="training jsonl in data/ in place of train_file (arms)"),
-                           p.add_argument("--exclude-dev", action="store_true"))
+                           p.add_argument("--exclude-dev", action="store_true"),
+                           p.add_argument("--auto-edit", type=int, default=0,
+                                          help="every N steps: find the weights behind wrong decisions and edit them"),
+                           p.add_argument("--auto-plan", default="rows", choices=["rows", "rome", "steer"]),
+                           p.add_argument("--auto-k", type=int, default=32, help="neurons per auto edit"),
+                           p.add_argument("--auto-rows", type=int, default=64, help="check rows and control rows"))
     p = add("data")
     p.add_argument("--split", choices=["test", "train", "dev"], required=True)
     p.add_argument("--n", type=int, default=400)

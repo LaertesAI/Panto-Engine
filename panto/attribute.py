@@ -54,16 +54,11 @@ def banned_files(spec):
     return {os.path.realpath(os.path.join(data, f)) for f in spec["test_sets"].values()} | {os.path.realpath(dev_path(spec))}
 
 
-def fit_rows(task, file=None, samples=2000, seed=0):
-    """Rows an edit may fit on: the training file (or file, in data/) without the dev ids and without the ids and
-    requests of every frozen test set. A test set file or the dev file is refused."""
+def safe_rows(task, rows):
+    """rows without the dev ids and without the ids and requests of every frozen test set."""
     from .dev import dev_ids
     spec = task.spec
     data = spec.path("data")
-    name = file or spec["train_file"]
-    path = os.path.join(data, name)
-    if os.path.realpath(path) in banned_files(spec):
-        raise SystemExit(f"{name} is a frozen test set or the dev split: edits never fit on it")
     skip, reqs = set(dev_ids(spec)), set()
     for f in spec["test_sets"].values():
         p = os.path.join(data, f)
@@ -72,8 +67,18 @@ def fit_rows(task, file=None, samples=2000, seed=0):
                 skip.add(r["id"])
                 if r.get("request"):
                     reqs.add(r["request"])
-    rows = sorted((r for r in read_jsonl(path) if r["id"] not in skip and r.get("request") not in reqs),
-                  key=lambda r: r["id"])
+    return [r for r in rows if r["id"] not in skip and r.get("request") not in reqs]
+
+
+def fit_rows(task, file=None, samples=2000, seed=0):
+    """Rows an edit may fit on: the training file (or file, in data/) after safe_rows. A test set file or the dev
+    file is refused."""
+    spec = task.spec
+    name = file or spec["train_file"]
+    path = os.path.join(spec.path("data"), name)
+    if os.path.realpath(path) in banned_files(spec):
+        raise SystemExit(f"{name} is a frozen test set or the dev split: edits never fit on it")
+    rows = sorted(safe_rows(task, read_jsonl(path)), key=lambda r: r["id"])
     if samples and len(rows) > samples:
         rows = random.Random(seed).sample(rows, samples)
     return rows

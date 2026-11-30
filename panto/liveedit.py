@@ -142,7 +142,7 @@ class LiveEdits:
     def _touch(self, name):
         if name not in self.orig:
             W = _lin(self.lm, name).weight
-            self.orig[name] = W.data.detach().float().cpu()
+            self.orig[name] = W.data.detach().float().cpu().clone()     # a copy also for float32 on the CPU
             self.acc[name] = torch.zeros_like(self.orig[name])
         return _lin(self.lm, name).weight
 
@@ -160,7 +160,7 @@ class LiveEdits:
         lin = _lin(self.lm, name)
         w = lin.weight
         if name not in self.borig:
-            self.borig[name] = None if lin.bias is None else lin.bias.data.detach().float().cpu()
+            self.borig[name] = None if lin.bias is None else lin.bias.data.detach().float().cpu().clone()
             self.bacc[name] = torch.zeros(w.shape[0])
         if v.shape[0] != w.shape[0]:
             raise ValueError(f"{name}: bias of {v.shape[0]} against {w.shape[0]} outputs")
@@ -215,6 +215,40 @@ class LiveEdits:
         self.done[str(e["id"])] = dict(kind="base", weights=weights, biases=biases)
         return dict(matrices=sorted(weights), biases=sorted(biases),
                     delta_norm={n: round(float(D.norm()), 6) for n, D in weights.items()}, realized_norm=real)
+
+    # ---------------- exact reset (auto edit) ----------------
+    def snapshot(self, weights=(), biases=()):
+        """State of these matrices and biases, for restore(). Restoring gives the same bits as before."""
+        snap = dict(w={}, b={})
+        for n in weights:
+            self._touch(n)
+            snap["w"][n] = self.acc[n].clone()
+        for n in biases:
+            snap["b"][n] = (self.bacc[n].clone() if n in self.bacc else None, _lin(self.lm, n).bias)
+        return snap
+
+    def restore(self, snap):
+        for n, acc in snap["w"].items():
+            self.acc[n] = acc.clone()
+            W = _lin(self.lm, n).weight
+            W.data.copy_((self.orig[n] + acc).to(W.device, W.dtype))
+        for n, (acc, bias) in snap["b"].items():
+            _lin(self.lm, n).bias = bias
+            if acc is None:
+                self.borig.pop(n, None)
+                self.bacc.pop(n, None)
+            else:
+                self.bacc[n] = acc.clone()
+
+    def add(self, weights=None, biases=None, record=None):
+        """Adds float32 deltas to base weights and biases, as a line of the file would. record: an id that a
+        rollback line can name later."""
+        for n, D in (weights or {}).items():
+            self._add_weight(n, D)
+        for n, v in (biases or {}).items():
+            self._add_bias(n, v)
+        if record:
+            self.done[str(record)] = dict(kind="base", weights=dict(weights or {}), biases=dict(biases or {}))
 
     def _lora(self, factor):
         n = 0

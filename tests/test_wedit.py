@@ -435,5 +435,76 @@ class TestLive(unittest.TestCase):
         self.assertEqual(len(open(os.path.join(self.dir, "live_edits.jsonl")).readlines()), 1)
 
 
+class TestAutoEdit(unittest.TestCase):
+    """The closed loop on a peft model that says none too often: a kept edit lowers the check errors, a rejected one
+    leaves the exact bits, LoRA gets no gradient."""
+
+    def setUp(self):
+        from peft import LoraConfig, get_peft_model
+        from panto.io import write_jsonl
+        from panto.task import TaskSpec
+        d = tempfile.mkdtemp()
+        os.makedirs(os.path.join(d, "data"))
+        self.rows = rows(16, 8)
+        write_jsonl(os.path.join(d, "data", "test_a.jsonl"), [dict(id="t0", request="zz")])
+        self.task = FakeTask()
+        self.task.spec = TaskSpec(dir=d, data="data", train_file="train.jsonl", test_sets={"a": "test_a.jsonl"})
+        self.tok = WordTok()
+        base = tiny(seed=7)
+        favor(base, [at.decision_example(self.tok, self.task, r) for r in self.rows], margin=0.5)
+        self.pm = get_peft_model(base, LoraConfig(r=2, lora_alpha=4, target_modules=["q_proj"]))
+        self.pm.train()
+        self.run_dir = tempfile.mkdtemp()
+        self.live = liveedit.LiveEdits(self.run_dir, self.pm)
+
+    def auto(self, plan, **kw):
+        from panto.autoedit import AutoEdit
+        return AutoEdit(self.task, self.tok, self.rows, True, self.live, every=5, plan=plan, k=8, n_rows=10,
+                        batch_size=8, token_budget=9999, **kw)
+
+    def state(self):
+        return {n: p.detach().clone() for n, p in self.pm.base_model.model.named_parameters()}
+
+    def test_only_on_multiples(self):
+        a = self.auto("rows")
+        self.assertIsNone(a.maybe(0))
+        self.assertIsNone(a.maybe(3))
+
+    def test_plans_keep_or_reset_exactly(self):
+        for plan in ("rows", "rome", "steer"):
+            before = self.state()
+            rec = self.auto(plan).maybe(5)
+            self.assertEqual(rec["status"], "ok", rec)
+            self.assertTrue(self.pm.training)
+            self.assertTrue(all(p.grad is None for p in self.pm.parameters()))
+            if rec["kept"]:
+                self.assertLess(rec["errors_after"], rec["errors_before"])
+                self.assertIn("auto-5", self.live.done)
+                self.live.restore(self.live.snapshot())       # no-op snapshot keeps the edit
+                self.live._apply(dict(op="rollback", target="auto-5", id="rb"))
+            after = self.state()
+            for n in before:
+                self.assertTrue(torch.equal(before[n], after[n]), (plan, n))
+            self.assertTrue(all(lin.self_attn.o_proj.bias is None for lin in self.pm.base_model.model.model.layers)
+                            or plan != "steer" or rec["kept"])
+
+    def test_reject_restores_bits(self):
+        before = self.state()
+        rec = self.auto("rows", max_drop=-100.0).maybe(5)   # control would have to rise 100 points
+        self.assertFalse(rec["kept"])
+        after = self.state()
+        self.assertTrue(all(torch.equal(before[n], after[n]) for n in before))
+        line = json.loads(open(os.path.join(self.run_dir, "auto_edits.jsonl")).readline())
+        self.assertEqual(line["step"], 5)
+        self.assertIn("errors_before", line)
+        self.assertIn("weights", line)
+
+    def test_kept_edit_lowers_errors(self):
+        rec = self.auto("rows", sizes=(0.1, 0.3, 1.0, 3.0)).maybe(5)
+        self.assertGreater(rec["errors_before"], 0)
+        if rec["kept"]:
+            self.assertTrue(self.live.save(tempfile.mkdtemp()))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -116,7 +116,7 @@ def batch_loss(model, batch, dev, weight, anchor=0.0):
 
 def run(task, run_dir, out_dir, mode="mix", think=True, epochs=1, lr=3e-4, seed=0, weight=0.5, rank=16,
         batch_size=12, token_budget=7000, soft_path=None, data_file=None, probe=0, limit=0, layers=None,
-        exclude_ids=None, anchor=0.0, anchor_sources=None, targets_file=None):
+        exclude_ids=None, anchor=0.0, anchor_sources=None, targets_file=None, auto=None):
     from peft import LoraConfig, get_peft_model
     spec = task.spec
     t0 = time.time()
@@ -178,6 +178,8 @@ def run(task, run_dir, out_dir, mode="mix", think=True, epochs=1, lr=3e-4, seed=
     log, step, tokens = [], 0, 0
     from .liveedit import LiveEdits
     live = LiveEdits(run_dir, pm)                         # weight edits from runs/RUN/live_edits.jsonl between steps
+    from .autoedit import AutoEdit
+    auto = AutoEdit(task, tok, rows, think, live, **auto) if auto else None    # --auto-edit N: closed loop
     torch.cuda.reset_peak_memory_stats()
     print(f"{len(ex)} examples ({aligned} with teacher labels, {replaced} with replaced targets, "
           f"{sum(e['anchor'] for e in ex)} anchored at {anchor}), {len(batches)} batches, {total} steps, mode {mode}, "
@@ -196,6 +198,7 @@ def run(task, run_dir, out_dir, mode="mix", think=True, epochs=1, lr=3e-4, seed=
                 sched.step()
                 opt.zero_grad(set_to_none=True)
                 live.poll(step)
+                auto and auto.maybe(step)
                 tokens += sum(len(e["ids"]) for e in batch)
                 if step % 20 == 0 or step == total - 1:
                     log.append((step, round(float(loss), 4)))
@@ -217,6 +220,7 @@ def run(task, run_dir, out_dir, mode="mix", think=True, epochs=1, lr=3e-4, seed=
                 anchor_sources=sorted(srcs), anchored=sum(e["anchor"] for e in ex),
                 targets_file=os.path.basename(targets_file) if targets_file else None, replaced_targets=replaced)
     meta["live_edits"] = live.summary()
+    meta["auto_edits"] = auto.summary() if auto else None
     if probe:
         meta["probe"] = True
         meta["est_epoch_s"] = round(sum(len(e["ids"]) for e in ex) / max(1, meta["tokens_per_s"]))
