@@ -1,0 +1,329 @@
+"""panto: the command line of the engine. Every GPU command first waits until no other python process holds the card.
+
+  panto data TASK --split test|train      write the frozen test sets once, or the training candidates
+  panto filter TASK                       drop duplicates and test overlap, write the training file and a check
+  panto teach TASK --run ID               soft labels of the teacher on the training file
+  panto train TASK --run ID --mode mix    LoRA on the student (modes gold, soft, mix)
+  panto eval TASK --run ID [--guard]      every test set, counts per subset, one line per question
+  panto bench TASK --run ID [--device cpu]  speed one request at a time
+  panto compare TASK RUN_A RUN_B --set S  exact McNemar test per subset
+  panto critique TASK --run ID --set S    error report for the next round
+  panto loop TASK --run ID                teach, train, eval with and without guard, bench, critique
+  panto probe TASK --run ID "request"     one request with its timing
+  panto export TASK --run ID --out DIR    the student with merged adapter as a plain model folder
+  panto runs TASK                         table of all runs
+  panto selftest                          the unit tests of the engine
+The run id "base" means the student without adapter.
+"""
+import argparse
+import json
+import os
+import shlex
+import sys
+import time
+
+from . import task as task_mod
+from .io import file_hash, now, read_json, read_jsonl, write_json, write_jsonl
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def _run_dir(t, rid):
+    d = os.path.join(t.spec.path("runs"), rid)
+    os.makedirs(d, exist_ok=True)
+    s = read_json(os.path.join(d, "settings.json"), {"run": rid, "task": t.spec["name"], "commands": []})
+    s["commands"].append({"time": now(), "argv": " ".join(shlex.quote(a) for a in sys.argv[1:])})
+    write_json(os.path.join(d, "settings.json"), s)
+    return d
+
+
+def _cache(t, rid):
+    d = os.path.join(t.spec.path("cache"), rid)
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def _adapter(t, rid):
+    if rid == "base":
+        return None
+    p = os.path.join(t.spec.path("cache"), rid, "adapter")
+    if not os.path.isdir(p):
+        sys.exit(f"no adapter for run {rid} at {p}")
+    return p
+
+
+def _gpu():
+    from .gpu import wait_free
+    waited = wait_free()
+    if waited:
+        print(f"GPU free after {waited} min", flush=True)
+
+
+def _think(t, rid, a):
+    if a.think is not None:
+        return a.think
+    tr = read_json(os.path.join(t.spec.path("runs"), rid, "train.json"), {})
+    return tr.get("think", True) if rid != "base" else True
+
+
+def cmd_data(t, a):
+    spec = t.spec
+    if a.split == "test":
+        only = set(a.only.split(",")) if a.only else None
+        if a.force and not only:
+            sys.exit("--force needs --only NAME: a frozen test set is never rewritten by accident")
+        frozen_path = os.path.join(spec.path("data"), "frozen.json")
+        frozen = read_json(frozen_path, {})
+        for name, fname in spec["test_sets"].items():
+            path = os.path.join(spec.path("data"), fname)
+            if only and name not in only:
+                continue
+            if os.path.exists(path) and not a.force:
+                print(f"{fname} exists, a test set is written once")
+                frozen.setdefault(name, file_hash(path))
+                continue
+            rows = t.build("test", name=name)
+            if rows is None:
+                print(f"{name}: kept as it is (built elsewhere)")
+                continue
+            write_jsonl(path, rows)
+            frozen[name] = file_hash(path)
+            print(f"{name}: {len(rows)} rows -> {fname}, hash {frozen[name]}")
+        write_json(frozen_path, frozen)
+    else:
+        rows = t.build("train", seed=a.seed)
+        path = os.path.join(spec.path("data"), spec.get("candidates_file", "candidates.jsonl"))
+        write_jsonl(path, rows)
+        print(f"{len(rows)} candidates -> {os.path.basename(path)}")
+
+
+def cmd_filter(t, a):
+    from .report import check_data, filter_rows
+    spec = t.spec
+    cand = read_jsonl(os.path.join(spec.path("data"), spec.get("candidates_file", "candidates.jsonl")))
+    tests = {n: read_jsonl(os.path.join(spec.path("data"), f)) for n, f in spec["test_sets"].items()}
+    kept, drop = filter_rows(t, cand, tests)
+    write_jsonl(os.path.join(spec.path("data"), spec["train_file"]), kept)
+    check = check_data(t, kept, tests)
+    check["dropped"] = drop
+    write_json(os.path.join(spec.path("data"), "filter_check.json"), check)
+    print(json.dumps({"kept": len(kept), "dropped": drop}, ensure_ascii=False))
+
+
+def cmd_selfgen(t, a):
+    from . import selfgen
+    _gpu()
+    selfgen.run(t, os.path.join(t.spec.path("data"), a.out), think=a.think is not False, limit=a.limit,
+                batch_size=a.batch_size, token_budget=a.token_budget, sources=[x for x in a.sources.split(",") if x])
+
+
+def cmd_teach(t, a):
+    from . import teach
+    rd = _run_dir(t, a.run)
+    _gpu()
+    teach.run(t, rd, os.path.join(_cache(t, a.run), "teacher_soft.pt"), think=a.think is not False, limit=a.limit,
+              batch_size=a.batch_size, token_budget=a.token_budget)
+
+
+def cmd_train(t, a):
+    from . import train
+    rd = _run_dir(t, a.run)
+    soft = os.path.join(t.spec.path("cache"), a.soft_from or a.run, "teacher_soft.pt")
+    if a.mode != "gold" and not os.path.exists(soft):
+        sys.exit(f"mode {a.mode} needs teacher labels: run panto teach first ({soft})")
+    _gpu()
+    train.run(t, rd, os.path.join(_cache(t, a.run), "adapter"), mode=a.mode, think=a.think is not False,
+              epochs=a.epochs, lr=a.lr, seed=a.seed, weight=a.weight, rank=a.rank, soft_path=soft, probe=a.probe,
+              limit=a.limit, batch_size=a.batch_size, token_budget=a.token_budget, anchor=a.anchor,
+              anchor_sources=[x for x in a.anchor_sources.split(",") if x],
+              targets_file=os.path.join(t.spec.path("data"), a.targets) if a.targets else None,
+              data_file=os.path.join(t.spec.path("data"), a.data) if a.data else None)
+
+
+def cmd_eval(t, a):
+    from .evaluate import evaluate
+    rd = _run_dir(t, a.run)
+    _gpu()
+    sets = a.sets.split(",") if a.sets else None
+    evaluate(t, rd, _adapter(t, a.run), think=_think(t, a.run, a), guard=a.guard, sets=sets, limit=a.limit,
+             batch_size=a.batch_size, token_budget=a.token_budget)
+
+
+def cmd_bench(t, a):
+    from .evaluate import bench
+    rd = _run_dir(t, a.run)
+    if a.device != "cpu":
+        _gpu()
+    bench(t, rd, _adapter(t, a.run), think=_think(t, a.run, a), guard=not a.no_guard, n=a.n, dev=a.device)
+
+
+def cmd_compare(t, a):
+    from .report import compare
+    root = t.spec.path("runs")
+    res = compare(t, os.path.join(root, a.run_a), os.path.join(root, a.run_b), a.set)
+    print(f"| Subset | n | {a.run_a} | {a.run_b} | wins : losses | p |\n|---|---|---|---|---|---|")
+    for k, v in res.items():
+        print(f"| {k} | {v['n']} | {v['a_right']} | {v['b_right']} | {v['wins']} : {v['losses']} | {v['p']} |")
+    write_json(os.path.join(root, a.run_a, f"compare_{a.run_b}_{a.set}.json"), res)
+
+
+def cmd_critique(t, a):
+    from .report import critique
+    print(critique(t, os.path.join(t.spec.path("runs"), a.run), a.set))
+
+
+def cmd_loop(t, a):
+    from . import teach, train
+    from .evaluate import bench, evaluate
+    from .report import critique
+    rd = _run_dir(t, a.run)
+    cache = _cache(t, a.run)
+    think = a.think is not False
+    soft = os.path.join(cache, "teacher_soft.pt")
+    _gpu()
+    if a.mode != "gold" and not os.path.exists(soft):
+        teach.run(t, rd, soft, think=think, batch_size=max(8, a.batch_size // 2), token_budget=2 * a.token_budget)
+        import torch
+        torch.cuda.empty_cache()
+    _gpu()
+    train.run(t, rd, os.path.join(cache, "adapter"), mode=a.mode, think=think, epochs=a.epochs, lr=a.lr,
+              seed=a.seed, weight=a.weight, rank=a.rank, soft_path=soft, batch_size=a.batch_size,
+              token_budget=a.token_budget)
+    import gc
+    import torch
+    gc.collect()
+    torch.cuda.empty_cache()
+    _gpu()
+    from .evaluate import _load
+    tok, model, _ = _load(t.spec, os.path.join(cache, "adapter"))
+    for guard in (False, True):
+        evaluate(t, rd, os.path.join(cache, "adapter"), think=think, guard=guard, model=model, tok=tok,
+                 batch_size=a.eval_batch)
+    bench(t, rd, os.path.join(cache, "adapter"), think=think, guard=True, model=model, tok=tok)
+    for name in t.spec["test_sets"]:
+        print(critique(t, rd, name + "_guard"))
+
+
+def cmd_probe(t, a):
+    from .evaluate import _load
+    from .generate import decode_one
+    tok, model, load_s = _load(t.spec, _adapter(t, a.run), a.device)
+    think = _think(t, a.run, a)
+    row = t.probe_row(a.request, host=a.host, tools=a.tools.split(",") if a.tools else None)
+    o = decode_one(model, tok, t.prompt(tok, row, think), t, think, t.guard(tok, row, think))
+    print(o["output"])
+    print(json.dumps({k: v for k, v in o.items() if k != "output"} | {"load_s": load_s}))
+
+
+def cmd_export(t, a):
+    from .models import export_merged
+    out = os.path.expanduser(a.out)
+    export_merged(t.spec["student"], _adapter(t, a.run), out)
+    tr = read_json(os.path.join(t.spec.path("runs"), a.run, "train.json"), {})
+    write_json(os.path.join(out, "nostos_meta.json"), {"task": t.spec["name"], "run": a.run, "think": tr.get("think", True),
+                                                      "exported": now(), "base": t.spec["student"]})
+    print("exported to", out)
+
+
+def cmd_runs(t, a):
+    from .report import list_runs
+    rows = list_runs(t.spec)
+    keys = []
+    for r in rows:
+        keys += [k for k in r if k not in keys]
+    print("| " + " | ".join(keys) + " |\n|" + "---|" * len(keys))
+    for r in rows:
+        print("| " + " | ".join(str(r.get(k, "")) for k in keys) + " |")
+
+
+def cmd_selftest(a):
+    import unittest
+    suite = unittest.defaultTestLoader.discover(os.path.join(os.path.dirname(HERE), "tests"))
+    r = unittest.TextTestRunner(verbosity=2).run(suite)
+    sys.exit(0 if r.wasSuccessful() else 1)
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="panto", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    def add(name, *extra):
+        p = sub.add_parser(name)
+        p.add_argument("task")
+        for e in extra:
+            e(p)
+        return p
+
+    run = lambda p: p.add_argument("--run", required=True)
+    think = lambda p: (p.add_argument("--think", dest="think", action="store_true", default=None),
+                       p.add_argument("--no-think", dest="think", action="store_false"))
+    limit = lambda p: p.add_argument("--limit", type=int, default=0)
+    trainargs = lambda p: (p.add_argument("--mode", default="mix", choices=["gold", "soft", "mix"]),
+                           p.add_argument("--epochs", type=int, default=1), p.add_argument("--lr", type=float, default=3e-4),
+                           p.add_argument("--seed", type=int, default=0), p.add_argument("--weight", type=float, default=0.5),
+                           p.add_argument("--rank", type=int, default=16),
+                           p.add_argument("--batch-size", type=int, default=12),
+                           p.add_argument("--token-budget", type=int, default=7000),
+                           p.add_argument("--eval-batch", type=int, default=16),
+                           p.add_argument("--anchor", type=float, default=0.0,
+                                          help="weight of KL(base || student) at the target tokens, 0 = off"),
+                           p.add_argument("--anchor-sources", default="", help="sources that get the anchor, all if empty"),
+                           p.add_argument("--targets", default="", help="jsonl in data/ that replaces targets (selfgen)"),
+                           p.add_argument("--data", default="", help="training jsonl in data/ in place of train_file (arms)"))
+    p = add("data")
+    p.add_argument("--split", choices=["test", "train"], required=True)
+    p.add_argument("--seed", type=int, default=1)
+    p.add_argument("--force", action="store_true")
+    p.add_argument("--only", default="", help="names of test sets, comma separated")
+    add("filter")
+    p = add("teach", run, think, limit)
+    p.add_argument("--batch-size", type=int, default=8)
+    p.add_argument("--token-budget", type=int, default=12000)
+    p = add("selfgen", think, limit)
+    p.add_argument("--out", default="selfgen.jsonl", help="file in data/ for panto train --targets")
+    p.add_argument("--sources", default="", help="only training rows of these sources, all if empty")
+    p.add_argument("--batch-size", type=int, default=8)
+    p.add_argument("--token-budget", type=int, default=6000)
+    p = add("train", run, think, limit, trainargs)
+    p.add_argument("--soft-from", default=None)
+    p.add_argument("--probe", type=int, default=0)
+    p = add("eval", run, think, limit)
+    p.add_argument("--guard", action="store_true")
+    p.add_argument("--sets", default="")
+    p.add_argument("--batch-size", type=int, default=16)
+    p.add_argument("--token-budget", type=int, default=16000, help="Qwen3-0.6B needs about 4000 on 2.4 GB free")
+    p = add("bench", run, think)
+    p.add_argument("--device", default="cuda", choices=["cuda", "cpu"])
+    p.add_argument("--n", type=int, default=40)
+    p.add_argument("--no-guard", action="store_true")
+    p = add("compare")
+    p.add_argument("run_a")
+    p.add_argument("run_b")
+    p.add_argument("--set", required=True)
+    p = add("critique", run)
+    p.add_argument("--set", required=True)
+    add("loop", run, think, trainargs)
+    p = add("probe", run, think)
+    p.add_argument("request")
+    p.add_argument("--host", default="claude-code")
+    p.add_argument("--tools", default="")
+    p.add_argument("--device", default=None)
+    p = add("export", run)
+    p.add_argument("--out", required=True)
+    add("runs")
+    sub.add_parser("selftest")
+    a = ap.parse_args(argv)
+    if a.cmd == "selftest":
+        return cmd_selftest(a)
+    os.environ.setdefault("HF_HUB_OFFLINE", "1")
+    os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
+    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+    t = task_mod.load(a.task)
+    t0 = time.time()
+    globals()["cmd_" + a.cmd](t, a)
+    if a.cmd not in ("runs", "compare"):
+        print(f"done in {time.time() - t0:.0f} s", flush=True)
+
+
+if __name__ == "__main__":
+    main()
