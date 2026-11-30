@@ -23,6 +23,7 @@ from .io import file_hash, now, read_jsonl, write_json
 from .models import end_text, inner_and_head, load_student, load_tok
 
 CHUNK = 192
+ANCHOR_CHUNK = 48       # the anchor holds two full-vocabulary log softmax tensors per chunk: 48 x 151936 x 4 B = 29 MB each
 LORA_TARGETS = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
 
 
@@ -40,7 +41,7 @@ def _anchor_chunk(head, h, h0):
     lps = torch.log_softmax(head(h).float(), -1)
     with torch.no_grad():
         lp0 = torch.log_softmax(head(h0).float(), -1)
-    return (lp0.exp() * (lp0 - lps)).sum()
+    return torch.nn.functional.kl_div(lps, lp0, reduction="sum", log_target=True)
 
 
 def batch_loss(model, batch, dev, weight, anchor=0.0):
@@ -80,8 +81,8 @@ def batch_loss(model, batch, dev, weight, anchor=0.0):
         hs = torch.cat([h[i, b["p0"] - 1:b["p0"] - 1 + b["m"]] for i, b in anc])
         h0s = torch.cat([h0[i, b["p0"] - 1:b["p0"] - 1 + b["m"]] for i, b in anc])
         ak = 0.0
-        for c in range(0, hs.shape[0], CHUNK):
-            ak = ak + checkpoint(_anchor_chunk, head, hs[c:c + CHUNK], h0s[c:c + CHUNK], use_reentrant=False)
+        for c in range(0, hs.shape[0], ANCHOR_CHUNK):
+            ak = ak + checkpoint(_anchor_chunk, head, hs[c:c + ANCHOR_CHUNK], h0s[c:c + ANCHOR_CHUNK], use_reentrant=False)
         loss = loss + anchor * ak / hs.shape[0]
     return loss, n_ce, n_kl
 
