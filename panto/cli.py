@@ -11,6 +11,7 @@
   panto loop TASK --run ID                teach, train, eval with and without guard, bench, critique
   panto sleep TASK [--step S]             one night of the sleep cycle: prepare (dreams, sampled practice, bank),
                                           train (LoRA on the night base), morning (gate, merge into the next base)
+  panto goal TASK [--step S]              day rounds toward goal.json: status, pending, next (one step), or a step
   panto probe TASK --run ID "request"     one request with its timing
   panto export TASK --run ID --out DIR    the student with merged adapter as a plain model folder
   panto runs TASK                         table of all runs
@@ -190,13 +191,32 @@ def cmd_sleep(t, a):
                           limit=a.eval_limit)
 
 
+def cmd_goal(t, a):
+    from . import goal, pause
+    pause.install()
+    if a.step == "status":
+        return goal.status(t)
+    n, step = goal.pending(t)
+    if a.step == "pending":
+        print(n, step)
+        return
+    step = step if a.step == "next" else a.step
+    if step in ("done", "wait"):
+        print("goal reached and checked on the sealed set" if step == "done" else "the sleep cycle is not started yet")
+        return
+    if step != "plan":
+        _gpu()
+    goal.run_step(t, step, batch_size=a.batch_size, token_budget=a.token_budget, seed=a.seed)
+
+
 def cmd_eval(t, a):
     from .evaluate import evaluate
     rd = _run_dir(t, a.run)
     _gpu()
     sets = a.sets.split(",") if a.sets else None
     evaluate(t, rd, _adapter(t, a.run), think=_think(t, a.run, a), guard=a.guard, sets=sets, limit=a.limit,
-             batch_size=a.batch_size, token_budget=a.token_budget)
+             batch_size=a.batch_size, token_budget=a.token_budget, unseal=a.unseal or None, force=a.force,
+             why="panto eval --unseal by hand" if a.unseal else "")
 
 
 def cmd_bench(t, a):
@@ -368,9 +388,17 @@ def main(argv=None):
     p.add_argument("--token-budget", type=int, default=4000)
     p.add_argument("--train-batch", type=int, default=8)
     p.add_argument("--train-budget", type=int, default=4500)
+    p = add("goal")
+    p.add_argument("--step", default="status",
+                   choices=["status", "pending", "next", "base_eval", "plan", "train", "eval", "decide", "final"])
+    p.add_argument("--batch-size", type=int, default=6)
+    p.add_argument("--token-budget", type=int, default=4000)
+    p.add_argument("--seed", type=int, default=0)
     p = add("eval", run, think, limit)
     p.add_argument("--guard", action="store_true")
     p.add_argument("--sets", default="")
+    p.add_argument("--unseal", default="", help="read this sealed set once (logged, at most sealed_max_uses times)")
+    p.add_argument("--force", action="store_true", help="--unseal past sealed_max_uses")
     p.add_argument("--batch-size", type=int, default=16)
     p.add_argument("--token-budget", type=int, default=16000, help="Qwen3-0.6B needs about 4000 on 2.4 GB free")
     p = add("bench", run, think)
@@ -402,7 +430,7 @@ def main(argv=None):
     t = task_mod.load(a.task)
     t0 = time.time()
     globals()["cmd_" + a.cmd](t, a)
-    if a.cmd not in ("runs", "compare"):
+    if a.cmd not in ("runs", "compare") and getattr(a, "step", "") not in ("status", "pending"):
         print(f"done in {time.time() - t0:.0f} s", flush=True)
 
 

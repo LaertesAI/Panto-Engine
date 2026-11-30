@@ -224,17 +224,23 @@ def prepare(task, night, practice_file=None, replay_file=None, k=4, temperature=
     return meta
 
 
+def night_base(task, night):
+    """The base a night was prepared on (prepare.json). Train and morning use it, so a base promoted by panto goal in
+    the day cannot mix into a night that started before."""
+    pr = read_json(os.path.join(night_dir(task, night), "prepare.json"), {})
+    return pr.get("base") or load_state(task)["base"]
+
+
 def train(task, night, out_dir, anchor=0.3, anchor_all=False, lr=2e-4, rank=16, batch_size=8, token_budget=4500,
           seed=0, think=True, probe=0):
     from . import train as T
-    st = load_state(task)
     rows = read_jsonl(os.path.join(night_dir(task, night), "train_rows.jsonl"))
     if anchor <= 0 and any(r.get("_ce") is False for r in rows):
         raise SystemExit("dreams train through the anchor alone: set --anchor above 0")
     if anchor_all:
         for r in rows:
             r["_anchor"] = True
-    task.spec["student"] = st["base"]
+    task.spec["student"] = night_base(task, night)
     run_dir = os.path.join(task.spec.path("runs"), f"{TAG}-n{night}")
     os.makedirs(run_dir, exist_ok=True)
     meta = T.run(task, run_dir, out_dir, mode="gold", think=think, lr=lr, seed=seed, rank=rank, batch_size=batch_size,
@@ -266,7 +272,16 @@ def morning(task, night, adapter, sets=None, max_drop=1.0, min_gain=0.0, think=T
     t0 = time.time()
     _, sp, _ = paths(task)
     st = load_state(task)
-    base = st["base"]
+    base = night_base(task, night)
+    if base != st["base"]:                                # panto goal promoted a new base after this night began
+        out = dict(stage="sleep_morning", time=now(), night=night, base_in=base, base_out=st["base"], released=False,
+                   stale=True, worst=0.0, mean=0.0, delta={}, new={}, base={})
+        st["night"] = max(st["night"], night)
+        st["history"].append({k: out[k] for k in ("night", "base_in", "base_out", "released", "worst", "mean", "delta")})
+        write_json(os.path.join(night_dir(task, night), "gate.json"), out)
+        write_json(sp, st)
+        print(f"night {night} is stale: prepared on {base}, the base is now {st['base']}", flush=True)
+        return out
     task.spec["student"] = base
     sets = sets or list(task.spec["test_sets"])
     run_dir = os.path.join(task.spec.path("runs"), f"{TAG}-n{night}")

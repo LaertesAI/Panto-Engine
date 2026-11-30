@@ -14,7 +14,8 @@ BLOCK=$("$PY" - "$TASK" <<'PY'
 import json, os, sys
 t = json.load(open(os.path.join(sys.argv[1], "task.json")))
 d = os.path.join(sys.argv[1], t.get("data", "data"))
-print(" ".join(f"-p InaccessiblePaths={os.path.join(d, f)}" for f in t["test_sets"].values()))
+files = list(t["test_sets"].values()) + list((t.get("sealed_sets") or {}).values())
+print(" ".join(f"-p InaccessiblePaths={os.path.join(d, f)}" for f in files))
 PY
 )
 step() {   # step NAME [unit options]

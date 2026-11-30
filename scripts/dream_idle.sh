@@ -57,6 +57,7 @@ start)
   test -f "$CONF" || exit 0
   test -e "$NIGHT" && { launch; exit 0; }
   systemctl --user is-active -q panto-dream && exit 0
+  systemctl --user is-active -q laertes-goal && { say "panto goal owns the day, no day dreams"; exit 0; }
   if systemctl --user list-units --state=active --no-legend 'nostos-*' | grep -q .; then
     say "a nostos round is queued or running, no day dreams"
     exit 0
@@ -80,7 +81,15 @@ loop)
 import json, os, sys
 t = json.load(open(os.path.join(sys.argv[1], "task.json")))
 d = os.path.join(sys.argv[1], t.get("data", "data"))
-print(" ".join(f"-p InaccessiblePaths={os.path.join(d, f)}" for f in t["test_sets"].values()))
+files = list(t["test_sets"].values()) + list((t.get("sealed_sets") or {}).values())
+print(" ".join(f"-p InaccessiblePaths={os.path.join(d, f)}" for f in files))
+PY
+)
+  SEALED=$("$PY" - "$TASK" <<'PY'
+import json, os, sys
+t = json.load(open(os.path.join(sys.argv[1], "task.json")))
+d = os.path.join(sys.argv[1], t.get("data", "data"))
+print(" ".join(f"-p InaccessiblePaths={os.path.join(d, f)}" for f in (t.get("sealed_sets") or {}).values()))
 PY
 )
   STATE="$TASK/runs/$TAG/state.json"
@@ -92,7 +101,7 @@ PY
   while [ ! -e "$STOP" ]; do
     read -r n s < <("$PY" -m panto.cli sleep "$TASK" --tag "$TAG" --step pending | grep -E '^[0-9]+ [a-z]+$')
     [ "$n" -gt "$UNTIL" ] && { say "night $n is past $UNTIL, cycle done"; break; }
-    extra=""
+    extra="$SEALED"
     [ "$s" = train ] && extra="$BLOCK"
     say "night $n $s"
     # The python process holds the lock through fd 9 and is the main process of the unit, so a pause can signal it

@@ -95,6 +95,14 @@ Idle mode: `scripts/dream_idle.sh start|stop` lets the cycle run while the PC is
 
 `scripts/night.sh TASK NIGHTS [options]` runs each step in its own systemd user unit behind the GPU lock. The train unit has `InaccessiblePaths` on every test set file, so it cannot read them.
 
+## Goal mode
+
+`panto goal TASK` works toward the target scores in `goal.json` without a human. Each day round trains LoRA on the champion, the current base of the sleep cycle, with one configuration on the next slice of the data. The round is then scored on the target and guard sets. A round that lowers the shortfall without letting any set fall more than 1 point is merged into a new champion, which the nights share. The next configuration changes one knob of the best configuration so far. When the shortfall reaches 0, the sealed set is read once, and the rounds stop.
+
+`scripts/goal_runner.sh` (service `laertes-goal`) runs the steps in the day. It waits during the night window, while rounds started by hand run, and while day dreams run. `panto goal TASK --step status` prints the report and writes `runs/goal/status.md`.
+
+Sealed sets (`task.json` "sealed_sets") can be read only through `panto eval --unseal NAME`. Every read is logged, and after `sealed_max_uses` reads (default 3) the command needs `--force`. Loops get InaccessiblePaths on them.
+
 ## Models and hardware, in order
 
 | Step | Student | Machine |
