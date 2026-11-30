@@ -379,6 +379,19 @@ class Idle(unittest.TestCase):
         self.assertEqual(out, [[f"r{i}!"] for i in range(4)])
         self.assertEqual(sum(len(c) for c in calls), 4)    # every row decoded once over both calls
 
+    def test_stop_file(self):
+        import tempfile
+        from panto import pause
+        with tempfile.TemporaryDirectory() as d:
+            f = os.path.join(d, "stop")
+            os.environ["PANTO_STOP_FILE"] = f
+            try:
+                self.assertFalse(pause.requested())
+                open(f, "w").close()
+                self.assertTrue(pause.requested())
+            finally:
+                del os.environ["PANTO_STOP_FILE"]
+
     def test_pending_order(self):
         import tempfile
         from panto import sleep

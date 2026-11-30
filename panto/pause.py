@@ -1,5 +1,9 @@
-"""Pause for panto sleep in idle mode. SIGTERM or SIGUSR1 sets a flag. Long steps check it after every batch, save
-what they have, and exit with code 75. The next start of the same step continues from the saved state."""
+"""Pause for panto sleep in idle mode, on Linux, macOS and Windows.
+
+Two ways to ask for a pause: a signal (SIGTERM, SIGUSR1 where it exists, SIGBREAK on Windows) or a stop file (the
+path in PANTO_STOP_FILE, checked once per batch). Long steps check requested() after every batch, save what they
+have, and exit with code 75. The next start of the same step continues from the saved state."""
+import os
 import signal
 import sys
 
@@ -12,12 +16,14 @@ def install():
         global _stop
         _stop = True
         print(f"signal {sig}: pausing after this batch", flush=True)
-    for s in (signal.SIGTERM, signal.SIGUSR1):
-        signal.signal(s, handler)
+    for name in ("SIGTERM", "SIGUSR1", "SIGBREAK"):
+        if hasattr(signal, name):
+            signal.signal(getattr(signal, name), handler)
 
 
 def requested():
-    return _stop
+    f = os.environ.get("PANTO_STOP_FILE")
+    return _stop or bool(f and os.path.exists(f))
 
 
 def exit_paused(what):

@@ -54,7 +54,7 @@ PY
     # alone (--kill-whom=main) and it saves before it exits.
     # shellcheck disable=SC2086
     systemd-run --user --wait --pipe -q --unit "panto-dream-step-$s-$(date +%s)" -p ManagedOOMPreference=avoid \
-      -p TimeoutStopSec=900 --working-directory="$ENG" $extra bash -c 'exec 9>"$0"; flock 9; exec "$@"' \
+      -p TimeoutStopSec=900 --setenv=PANTO_STOP_FILE="$STOP" --working-directory="$ENG" $extra bash -c 'exec 9>"$0"; flock 9; exec "$@"' \
       "$LOCK" "$PY" -m panto.cli sleep "$TASK" --tag "$TAG" --step "$s" --night "$n" $OPTS
     rc=$?
     if [ $rc -ne 0 ]; then
