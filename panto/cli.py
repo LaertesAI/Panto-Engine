@@ -127,6 +127,15 @@ def cmd_teach(t, a):
               batch_size=a.batch_size, token_budget=a.token_budget)
 
 
+def parse_layers(text):
+    """'18-27' or '3,5,9-11' -> sorted list of layer indices, None when empty."""
+    out = set()
+    for part in filter(None, text.replace(" ", "").split(",")):
+        a, _, b = part.partition("-")
+        out.update(range(int(a), int(b or a) + 1))
+    return sorted(out) or None
+
+
 def cmd_train(t, a):
     from . import train
     rd = _run_dir(t, a.run)
@@ -139,7 +148,8 @@ def cmd_train(t, a):
               limit=a.limit, batch_size=a.batch_size, token_budget=a.token_budget, anchor=a.anchor,
               anchor_sources=[x for x in a.anchor_sources.split(",") if x],
               targets_file=os.path.join(t.spec.path("data"), a.targets) if a.targets else None,
-              data_file=os.path.join(t.spec.path("data"), a.data) if a.data else None)
+              data_file=os.path.join(t.spec.path("data"), a.data) if a.data else None,
+              layers=parse_layers(a.layers), unfreeze=a.unfreeze, decision_weight=a.decision_weight)
 
 
 def cmd_sleep(t, a):
@@ -148,15 +158,15 @@ def cmd_sleep(t, a):
     if a.step == "init":
         return sleep.init(t, a.base or t.spec["student"])
     st = sleep.load_state(t)
-    n = a.night or st["night"] + 1
-    adapter = os.path.join(_cache(t, f"{a.tag}-n{n}"), "adapter")
-    think = a.think is not False
-    steps = ["prepare", "train", "morning"] if a.step == "all" else [a.step]
     if a.step == "status":
         print({k: st[k] for k in ("night", "base")})
         for h in st["history"]:
             print(h)
         return
+    n = a.night or st["night"] + 1
+    adapter = os.path.join(_cache(t, f"{a.tag}-n{n}"), "adapter")
+    think = a.think is not False
+    steps = ["prepare", "train", "morning"] if a.step == "all" else [a.step]
     _gpu()
     for s in steps:
         print(f"== sleep night {n} {s} on {st['base'] if s != 'morning' else sleep.load_state(t)['base']}", flush=True)
@@ -303,7 +313,12 @@ def main(argv=None):
                                           help="weight of KL(base || student) at the target tokens, 0 = off"),
                            p.add_argument("--anchor-sources", default="", help="sources that get the anchor, all if empty"),
                            p.add_argument("--targets", default="", help="jsonl in data/ that replaces targets (selfgen)"),
-                           p.add_argument("--data", default="", help="training jsonl in data/ in place of train_file (arms)"))
+                           p.add_argument("--data", default="", help="training jsonl in data/ in place of train_file (arms)"),
+                           p.add_argument("--layers", default="", help="LoRA only on these layers, e.g. 18-27 or 3,5,9"),
+                           p.add_argument("--unfreeze", type=int, default=0,
+                                          help="gradual unfreezing: top K layers learn first, K more per stage"),
+                           p.add_argument("--decision-weight", type=float, default=1.0,
+                                          help="weight of the cross entropy on the '- tool:' line"))
     p = add("data")
     p.add_argument("--split", choices=["test", "train"], required=True)
     p.add_argument("--seed", type=int, default=1)
