@@ -1,9 +1,12 @@
-"""Stage 8: edit. Two plans, both end in a new run that stage 5 and the comparison of stage 5 judge.
+"""Stage 8: edit. Six plans; each ends in a new run that stage 5 and the comparison of stage 5 judge.
 
 laser     no training. For the top matrices of the gradient ranking of the scan (never one on the protect list) the
           matrix is replaced by its truncated SVD at rank fraction rho. Each (matrix, rho) is scored on dev; the best
           one that gains MIN_GAIN points of call_ok over the current model is applied; up to 3 rounds, greedy.
-spectrum  stage 4 again with LoRA only on the top 25 % of the linear matrices by SNR, same data and seed as the parent.
+spectrum  stage 4 again with LoRA only on the top 25 % of the linear matrices by SNR, same data, seed, anchor and
+          targets as the parent, with the batch and token budget of panto edit (--train-batch-size, --train-token-budget).
+rome, memit, steer, arith  direct weight edits, see wedit.py. They need no scan; rome, memit and steer fit on
+          training rows without dev and test ids and read attribution.json of the parent when it exists.
 The result is written as edit.json with every tried and applied change and the abort checks of the design.
 """
 import os
@@ -126,73 +129,125 @@ def commands(task_arg, parent, new, sets):
 
 
 def run(task, task_arg, run_dir, parent, scan_dir, plan, new_dir, new_run, adapter, cache_dir, think=True,
-        guard=True, top=12, rounds=3, batch_size=16, token_budget=16000):
-    """Runs a plan and writes edit.json into new_dir."""
+        guard=True, top=12, rounds=3, batch_size=16, token_budget=16000, layers=None, scales=None, fit_file=None,
+        fit_samples=2000, max_rows=0, lam=None, mix=None, resolve=None, train_batch_size=12, train_token_budget=7000,
+        fit_batch=4, fit_token_budget=6000):
+    """Runs a plan and writes edit.json into new_dir. A plan that changes weights writes the merged model folder
+    cache_dir/model; rome, memit and steer also write cache_dir/deltas.pt (input for a live edit)."""
     from .dev import dev_path
     from .evaluate import dev_score
     from .gpu import log_job
     from .io import read_jsonl
-    from .models import load_tok
+    from .models import load_student, load_tok
     spec = task.spec
     t0 = time.time()
-    scan = read_json(os.path.join(scan_dir, "scan.json"))
-    protect = read_json(os.path.join(scan_dir, "scan_protect.json"))
-    if scan is None or protect is None:
-        raise SystemExit(f"no scan.json in {scan_dir}: run panto scan first")
     rows = read_jsonl(dev_path(spec))
     ptr = read_json(os.path.join(run_dir, "train.json"), {})
-    info = dict(stage="edit", time=now(), plan=plan, parent=parent, scan=os.path.basename(scan_dir), run=new_run,
-                think=think, guard=guard, dev_rows=len(rows), parent_seed=ptr.get("seed"),
+    info = dict(stage="edit", time=now(), plan=plan, parent=parent, scan=os.path.basename(scan_dir) if scan_dir else None,
+                run=new_run, think=think, guard=guard, dev_rows=len(rows), parent_seed=ptr.get("seed"),
                 dev_seen_in_parent_training=not ptr.get("exclude_dev", False),
                 single_seed="one run and one seed (README rule 6)")
     tok = load_tok(spec["student"])
     pct = lambda m: 100.0 * m["call_ok_rate"]
+    score = lambda m: pct(dev_score(task, m, tok, rows, think, guard, batch_size, token_budget))
+    out = os.path.join(cache_dir, "model")
+    wrote = False
+    if plan in ("laser", "spectrum"):
+        scan = read_json(os.path.join(scan_dir, "scan.json"))
+        protect = read_json(os.path.join(scan_dir, "scan_protect.json"))
+        if scan is None or protect is None:
+            raise SystemExit(f"no scan.json in {scan_dir}: run panto scan first")
     if plan == "laser":
-        from .models import load_student
         model = load_student(spec["student"], adapter)
         for p in model.parameters():
             p.requires_grad_(False)
-        res = run_laser(model, scan, protect, lambda m: pct(dev_score(task, m, tok, rows, think, guard, batch_size, token_budget)),
-                        top=top, rounds=rounds)
-        out = os.path.join(cache_dir, "model")
+        res = run_laser(model, scan, protect, score, top=top, rounds=rounds)
         model.save_pretrained(out, safe_serialization=True)
         tok.save_pretrained(out)
+        wrote = True
         info.update(res, model_dir=out, rhos=list(RHOS), top=top, rounds=rounds)
-        dev_new, gpu = res["final_dev"], time.time() - t0
-        info["checks"] = checks(res["parent_dev"], dev_new, gpu)
+        info["checks"] = checks(res["parent_dev"], res["final_dev"], time.time() - t0)
         if res["aborted"]:
             info["checks"][3]["status"] = "failed"
-    else:
+    elif plan == "spectrum":
         from . import train
         import gc
         if not ptr:
             raise SystemExit(f"run {parent} has no train.json: the spectrum plan repeats its training")
-        layers = train.layers_from_names(top_snr_modules(scan))
+        layers_s = train.layers_from_names(top_snr_modules(scan))
         data_file = os.path.join(spec.path("data"), ptr["data_file"])
         soft = os.path.join(spec.path("cache"), parent, "teacher_soft.pt")
         from .dev import dev_ids
         if ptr["mode"] != "gold" and not os.path.exists(soft):
             raise SystemExit(f"teacher labels of run {parent} are missing: {soft}")
+        tf = ptr.get("targets_file")
         meta = train.run(task, new_dir, os.path.join(cache_dir, "adapter"), mode=ptr["mode"], think=think,
                          epochs=ptr["epochs"], lr=ptr["lr"], seed=ptr["seed"], weight=ptr["kl_weight"] or 0.5,
-                         rank=ptr["rank"], soft_path=soft, data_file=data_file, layers=layers,
+                         rank=ptr["rank"], soft_path=soft, data_file=data_file, layers=layers_s,
+                         batch_size=train_batch_size, token_budget=train_token_budget,
+                         anchor=ptr.get("anchor") or 0.0, anchor_sources=ptr.get("anchor_sources") or None,
+                         targets_file=os.path.join(spec.path("data"), tf) if tf else None,
                          exclude_ids=dev_ids(spec) if ptr.get("exclude_dev") else None)
         gc.collect()
         torch.cuda.empty_cache()
-        from .models import load_student
         scores = []
         for ad in (adapter, os.path.join(cache_dir, "adapter")):
             m = load_student(spec["student"], ad)
-            scores.append(pct(dev_score(task, m, tok, rows, think, guard, batch_size, token_budget)))
+            scores.append(score(m))
             del m
             gc.collect()
             torch.cuda.empty_cache()
+        wrote = True
         info.update(parent_dev=scores[0], final_dev=scores[1], lora_modules=len(top_snr_modules(scan)),
                     modules=top_snr_modules(scan), train_seconds=meta["train_seconds"],
-                    parent_train_seconds=ptr.get("train_seconds"))
+                    parent_train_seconds=ptr.get("train_seconds"), anchor=ptr.get("anchor"),
+                    targets_file=tf, train_batch_size=train_batch_size, train_token_budget=train_token_budget)
         info["checks"] = checks(scores[0], scores[1], time.time() - t0)
+    elif plan in ("rome", "memit", "steer"):
+        from . import wedit
+        model = load_student(spec["student"], adapter)
+        for p in model.parameters():
+            p.requires_grad_(False)
+        dev = next(model.parameters()).device
+        att = read_json(os.path.join(run_dir, "attribution.json"))
+        att = att if att and att.get("fit_safe") else None
+        if plan == "steer" and not layers and att and att.get("best_steer_layer"):
+            layers = [att["best_steer_layer"]]
+        res, ds = wedit.run_plan(plan, task, model, tok, score, think, dev, layers=layers, scales=scales,
+                                 fit_file=fit_file, fit_samples=fit_samples, max_rows=max_rows, lam=lam,
+                                 batch_size=fit_batch, token_budget=fit_token_budget, attribution=att)
+        info.update(res, attribution_used=bool(att))
+        if ds is not None:
+            s = res["applied"]["scale"]
+            if plan == "steer":
+                wedit.ensure_o_bias(model)
+            model.save_pretrained(out, safe_serialization=True)
+            tok.save_pretrained(out)
+            wedit.Deltas(model, {n: s * d for n, d in ds.weights.items()}, {n: s * v for n, v in ds.biases.items()}) \
+                .save(os.path.join(cache_dir, "deltas.pt"), plan=plan, scale=s, parent=parent)
+            info.update(model_dir=out, deltas=os.path.join(cache_dir, "deltas.pt"))
+            wrote = True
+    elif plan == "arith":
+        from . import wedit
+        if not mix:
+            raise SystemExit("plan arith needs --mix, e.g. --mix 'r9-q3:0.5;r9-q3:1,r10-q3:0.5'")
+        model = load_student(spec["student"])
+        for p in model.parameters():
+            p.requires_grad_(False)
+        res = wedit.run_arith(model, wedit.parse_mix(mix), resolve, score, [(parent, 1.0)])
+        info.update(res)
+        if res["applied"]:
+            model.save_pretrained(out, safe_serialization=True)
+            tok.save_pretrained(out)
+            info["model_dir"] = out
+            wrote = True
+    else:
+        raise SystemExit(f"unknown plan {plan}")
+    if info.get("parent_dev") is not None and "checks" not in info:
+        info["checks"] = checks(info["parent_dev"], info["final_dev"], time.time() - t0)
+    info["model_written"] = wrote
     info["gpu_seconds"] = round(time.time() - t0, 1)
-    info["commands"] = commands(task_arg, parent, new_run, list(spec["test_sets"]))
+    info["commands"] = commands(task_arg, parent, new_run, list(spec["test_sets"])) if wrote else []
     write_json(os.path.join(new_dir, "edit.json"), info)
     log_job(new_dir, "edit_" + plan, time.time() - t0)
     return info

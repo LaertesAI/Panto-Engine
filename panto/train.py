@@ -176,6 +176,8 @@ def run(task, run_dir, out_dir, mode="mix", think=True, epochs=1, lr=3e-4, seed=
         opt, lambda s: min(1.0, (s + 1) / warm) * (0.1 + 0.9 * 0.5 * (1 + math.cos(math.pi * min(1.0, s / total)))))
     rng = random.Random(seed)
     log, step, tokens = [], 0, 0
+    from .liveedit import LiveEdits
+    live = LiveEdits(run_dir, pm)                         # weight edits from runs/RUN/live_edits.jsonl between steps
     torch.cuda.reset_peak_memory_stats()
     print(f"{len(ex)} examples ({aligned} with teacher labels, {replaced} with replaced targets, "
           f"{sum(e['anchor'] for e in ex)} anchored at {anchor}), {len(batches)} batches, {total} steps, mode {mode}, "
@@ -193,6 +195,7 @@ def run(task, run_dir, out_dir, mode="mix", think=True, epochs=1, lr=3e-4, seed=
                 opt.step()
                 sched.step()
                 opt.zero_grad(set_to_none=True)
+                live.poll(step)
                 tokens += sum(len(e["ids"]) for e in batch)
                 if step % 20 == 0 or step == total - 1:
                     log.append((step, round(float(loss), 4)))
@@ -213,12 +216,14 @@ def run(task, run_dir, out_dir, mode="mix", think=True, epochs=1, lr=3e-4, seed=
                 final_loss=log[-1][1] if log else None, loss_log=log, peak_mib=peak_mib(), anchor=anchor,
                 anchor_sources=sorted(srcs), anchored=sum(e["anchor"] for e in ex),
                 targets_file=os.path.basename(targets_file) if targets_file else None, replaced_targets=replaced)
+    meta["live_edits"] = live.summary()
     if probe:
         meta["probe"] = True
         meta["est_epoch_s"] = round(sum(len(e["ids"]) for e in ex) / max(1, meta["tokens_per_s"]))
         print({k: v for k, v in meta.items() if k != "loss_log"})
         return meta
     pm.save_pretrained(out_dir)
+    live.save(out_dir)
     write_json(os.path.join(run_dir, "train.json"), meta)
     log_job(run_dir, "train", time.time() - t0, steps=step)
     return meta

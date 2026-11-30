@@ -60,6 +60,8 @@ def load_student(model_id, adapter=None, dev=None, merge=True):
     m = AutoModelForCausalLM.from_pretrained(model_id, dtype=dtype, attn_implementation="sdpa").to(dev).eval()
     if adapter:
         from peft import PeftModel
+        from .liveedit import apply_base_edits
+        apply_base_edits(m, adapter)                      # base weights changed by live edits during training
         m = PeftModel.from_pretrained(m, adapter)
         scale_lora(m, float(os.environ.get("PANTO_LORA_SCALE", "1")))
         if merge:

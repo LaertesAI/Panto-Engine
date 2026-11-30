@@ -21,6 +21,8 @@ One loop with six stages, and two later stages that scan a trained student and e
 | 6 | `panto critique TASK --run ID --set S` | wrong answers of stage 5 | error report by kind of error and gold tool |
 | 7 | `panto scan TASK --run ID [--samples 100]` | student with merged adapter, dev split | `scan.json`, `scan_protect.json`, `scan_report.md` |
 | 8 | `panto edit TASK --run ID --scan ID --plan laser\|spectrum` | scan, dev split | new run with `edit.json`, then stage 5 on every frozen set |
+| 8 | `panto edit TASK --run ID --plan rome\|memit\|steer\|arith` | training rows without dev and test ids, dev split | new run with `edit.json`, merged model, `deltas.pt` |
+| 9 | `panto attribute TASK --run ID [--samples 2000]` | student with merged adapter, training rows without dev and test ids | `attribution.json`, `attribution.pt`, `attribution_report.md` |
 
 `panto loop TASK --run ID` runs stages 3 to 6 in a row. `panto compare TASK A B --set S` tests two runs against each
 other with the exact McNemar test per subset. `panto runs TASK` prints the table of all runs.
@@ -47,8 +49,45 @@ them, the embedding and the output layer. A matrix on that list is never edited.
   rank fractions 0.9, 0.8, 0.6, 0.2, 0.1, 0.05 and 0.01 by truncated SVD. Each try is scored on dev with `call_ok`.
   The best try is applied if it gains at least 1 point. Up to 3 rounds. The result is a merged model folder under
   `~/.cache/laertes/panto/TASK/NEW/model`, which `eval`, `bench`, `probe` and `export` load like an adapter.
-- `spectrum`: stage 4 again with LoRA only on the top 25 % of the linear matrices by SNR. Data, mode, seed and
-  learning rate come from `train.json` of the parent. `train.run(layers=...)` takes `{layer index: [module names]}`.
+- `spectrum`: stage 4 again with LoRA only on the top 25 % of the linear matrices by SNR. Data, mode, seed,
+  learning rate, anchor and selfgen targets come from `train.json` of the parent; `--train-batch-size` and
+  `--train-token-budget` set the batch. `train.run(layers=...)` takes `{layer index: [module names]}`.
+
+## Reading single weights and editing them directly
+
+The decision point is the position right after `- tool:` in the thought, teacher forced on the gold target.
+`m = logit(first token of the gold tool) - logit(" none")`. A row is `wrong_none` when the gold has a call and the
+argmax there is ` none`.
+
+`panto attribute` changes nothing. It sorts up to 2000 training rows (never dev or test ids) by the argmax at the
+decision point, then measures each MLP neuron of each layer over the `wrong_none` rows: gradient times activation,
+and attribution patching toward the mean of the `right_call` rows. Neuron c of layer l is `gate_proj` row c,
+`up_proj` row c and `down_proj` column c. Exact checks patch the top 10, 40 and 160 neurons, and add the
+per-layer steering vector as an `o_proj` bias; both count flipped `wrong_none` rows and broken `right_none` rows.
+`--set S` reads a frozen test set for diagnosis only; that file is marked and no edit reads it.
+
+The four direct plans of `panto edit` fit on training rows without dev and test ids and gate on dev with the
+same 1 point rule as `laser`. Each scale is scored; the best one counts only with the gain.
+
+- `rome`: rank 1 in one `down_proj`: mean key of the `wrong_none` rows, value from 25 Adam steps on the residual at
+  the decision point, second moment of keys from every position of 64 fit rows. Scales 0.25, 0.5, 1, 2.
+- `memit`: least squares in 3 `down_proj` layers, one value per `wrong_none` row; `right_none` and `right_call`
+  rows enter as keys with value 0, so they keep their answer.
+- `steer`: right_call mean minus wrong_none mean of the residual entering one layer, written into the `o_proj` bias of
+  that layer. The saved config gets `attention_bias: true` with zero q/k/v biases, so plain transformers loads it.
+- `arith`: base weights plus a sum of LoRA deltas, `--mix "r9-q3:0.5;r9-q3:1,r10-q3:0.5"` (each `;` one candidate).
+
+`--layers` picks the layers; without it rome and memit take the layers with the largest attribution in
+`attribution.json` of the parent, steer takes its best layer there or tries every layer on the fit rows.
+
+## Live edits during training
+
+`panto train` reads `runs/RUN/live_edits.jsonl` after every optimizer step and applies the lines that are due
+(`at_step`), with one `os.stat` per step while the file is unchanged. `panto live TASK --run ID '{"op": ...}'`
+checks a line and appends it. Ops: `delta` (a `deltas.pt` of `panto edit`), `rank1`, `zero` (rows or columns),
+`scale`, `lora_scale` and `rollback`. Each outcome goes to `live_edits.log.jsonl`; a bad line is logged and skipped.
+Base weights stay frozen for the optimizer; their changes are kept as float32 deltas and saved as `base_edits.pt`
+next to the adapter, and `load_student` applies that file before the adapter. The KL anchor sees the edited base.
 
 Both plans print the `panto eval` and `panto compare` commands for the parent and the new run on every frozen set.
 `edit.json` holds every tried and applied change and four abort checks. Any one of them rejects the edit.
