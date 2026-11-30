@@ -206,5 +206,73 @@ class Round10(unittest.TestCase):
         self.assertAlmostEqual(float(d0), 0.0, places=4)
 
 
+class Sleep(unittest.TestCase):
+    """panto sleep: bank, mix, gate, sampling, dreams without cross entropy (30.11.2026)."""
+
+    def test_bank_only_grows(self):
+        from panto.sleep import bank_add
+        bank, seen = [], set()
+        self.assertTrue(bank_add(bank, seen, {"id": "a"}, "t1", 1))
+        self.assertFalse(bank_add(bank, seen, {"id": "a"}, "t1", 2))
+        self.assertTrue(bank_add(bank, seen, {"id": "a"}, "t2", 2))
+        self.assertEqual([b["night"] for b in bank], [1, 2])
+
+    def test_mix_fractions(self):
+        from panto.sleep import mix_rows
+        bank = [{"id": f"b{i}", "target": "x", "row": {"id": f"b{i}"}} for i in range(70)]
+        practice = [{"id": f"p{i}"} for i in range(200)]
+        dreams = [{"id": f"d{i}", "target": "y", "row": {"id": f"d{i}"}} for i in range(200)]
+        rows, mix = mix_rows(bank, practice, dreams, 0.3, 0.25, 0)
+        self.assertEqual(mix, {"bank": 70, "real": 30, "dreams": 33})
+        d = [r for r in rows if r.get("_ce") is False]
+        self.assertEqual(len(d), 33)
+        self.assertTrue(all(r["_anchor"] for r in d))
+        self.assertTrue(all(r["_target"] == "x" for r in rows if r["id"].startswith("b")))
+        _, mix0 = mix_rows([], practice, dreams, 0.3, 0.25, 0)
+        self.assertEqual(mix0["real"], 200)          # empty bank: the night trains on the practice gold rows
+
+    def test_gate(self):
+        from panto.sleep import gate
+        self.assertTrue(gate({"a": 91.0, "b": 80.0}, {"a": 90.0, "b": 80.5})["released"])
+        self.assertFalse(gate({"a": 95.0, "b": 78.0}, {"a": 90.0, "b": 80.0})["released"])   # b falls 2 points
+        self.assertFalse(gate({"a": 89.5}, {"a": 90.0})["released"])                          # mean below 0
+        self.assertFalse(gate({}, {})["released"])
+
+    def test_drop_test_rows(self):
+        from panto.sleep import drop_test_rows
+        rows = [{"id": "1", "request": "Read a"}, {"id": "2", "request": "read A "}, {"id": "3", "request": "b"}]
+        from panto.sleep import _text_key
+        keep, n = drop_test_rows(rows, {"3"}, {_text_key({"request": "READ a"})})
+        self.assertEqual((keep, n), ([], 3))
+
+    def test_pick(self):
+        import torch
+        from panto.generate import pick
+        lg = torch.tensor([0.0, 5.0, 1.0])
+        self.assertEqual(pick(lg), 1)
+        g = torch.Generator().manual_seed(0)
+        seen = {pick(lg, 2.0, g) for _ in range(200)}
+        self.assertTrue({0, 1, 2} <= seen)
+
+    def test_dream_row_trains_through_anchor(self):
+        import torch
+        from peft import LoraConfig, get_peft_model
+        from transformers import Qwen2Config, Qwen2ForCausalLM
+        from panto.train import batch_loss
+        torch.manual_seed(0)
+        cfg = Qwen2Config(vocab_size=64, hidden_size=32, intermediate_size=64, num_hidden_layers=1, num_attention_heads=4,
+                          num_key_value_heads=2, max_position_embeddings=64)
+        pm = get_peft_model(Qwen2ForCausalLM(cfg), LoraConfig(r=4, lora_alpha=8, target_modules=["q_proj", "v_proj"]))
+        for n, p in pm.named_parameters():
+            if "lora_B" in n:
+                p.data.normal_(0, 0.5)
+        dream = {"ids": list(range(1, 11)), "p0": 5, "m": 5, "ce": False, "anchor": True}
+        gold = {"ids": list(range(2, 12)), "p0": 5, "m": 5, "ce": True, "anchor": False}
+        l1, n_ce, _ = batch_loss(pm, [dream, gold], "cpu", 0.0, anchor=1.0)
+        l0, _, _ = batch_loss(pm, [dream, gold], "cpu", 0.0, anchor=0.0)
+        self.assertEqual(n_ce, 5)                    # only the gold row counts for cross entropy
+        self.assertGreater(float(l1), float(l0))     # the dream adds the KL term
+
+
 if __name__ == "__main__":
     unittest.main()

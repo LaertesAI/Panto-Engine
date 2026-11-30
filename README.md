@@ -83,6 +83,16 @@ panto loop ../models/nostos/v2 --run think-mix --mode mix
 panto runs ../models/nostos/v2
 ```
 
+## Sleep cycle
+
+`panto sleep TASK --tag NAME` runs one night in three steps (Papers 79 and 80 of LaertesAI/research):
+
+- `prepare`: the night base writes dreams on replay rows and samples k answers per practice row. The task scorer checks each answer, and passes go into a bank that only grows.
+- `train`: LoRA on the night base. Dream rows train through the KL anchor alone, which pulls toward the last released model.
+- `morning`: gate on the frozen test sets. A released adapter is merged into the next night base.
+
+`scripts/night.sh TASK NIGHTS [options]` runs each step in its own systemd user unit behind the GPU lock. The train unit has `InaccessiblePaths` on every test set file, so it cannot read them.
+
 ## Models and hardware, in order
 
 | Step | Student | Machine |

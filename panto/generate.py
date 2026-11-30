@@ -35,7 +35,16 @@ def apply_call_bias(text, logits, bias, call_id, none_id):
 
 
 @torch.no_grad()
-def decode_batch(model, tok, prompts, task, think=True, guards=None, max_new=160):
+def pick(logits, temperature=0.0, gen=None):
+    """Next token: argmax at temperature 0, else a sample from softmax(logits / temperature)."""
+    if temperature <= 0:
+        return int(logits.argmax())
+    return int(torch.multinomial(torch.softmax(logits / temperature, -1), 1, generator=gen))
+
+
+def decode_batch(model, tok, prompts, task, think=True, guards=None, max_new=160, temperature=0.0, gen=None):
+    """Batched decoding, left padded. temperature > 0 samples (panto sleep practice), gen is a torch.Generator on the
+    model's device for repeatable samples."""
     dev = next(model.parameters()).device
     ids = [tok(p, add_special_tokens=False).input_ids for p in prompts]
     L = max(len(x) for x in ids)
@@ -66,7 +75,7 @@ def decode_batch(model, tok, prompts, task, think=True, guards=None, max_new=160
                 guards[b].filter(texts[b], logits[b])
             if bias:
                 apply_call_bias(texts[b], logits[b], bias, call_id, none_id)
-            t = int(logits[b].argmax())
+            t = pick(logits[b], temperature, gen)
             if t in ends:
                 done[b], ended[b] = True, True
                 nxt.append(tok.pad_token_id)
