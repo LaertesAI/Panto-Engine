@@ -26,12 +26,14 @@ Other panto commands on a night run need PANTO_STUDENT=<night base> (gate.json n
 """
 import gc
 import hashlib
+import json
 import os
 import random
 import time
 
 import torch
 
+from . import pause
 from .gpu import Timer, log_job
 from .io import now, read_json, read_jsonl, write_json, write_jsonl
 
@@ -127,19 +129,37 @@ def gate(new, base, max_drop=1.0, min_gain=0.0):
     return dict(delta=delta, worst=round(worst, 2), mean=round(mean, 2), released=ok)
 
 
-def _generate(task, model, tok, rows, think, k, temperature, batch_size, token_budget, max_new, seed):
+def _generate(task, model, tok, rows, think, k, temperature, batch_size, token_budget, max_new, seed, partial=None):
+    """k answers per row. With partial (a jsonl), every finished batch is appended there and skipped on a later call,
+    so a paused prepare continues where it stopped. Sample round s uses the seed seed * 1000 + s."""
     from .generate import batches_by_length, decode_batch
+    done = {}
+    if partial and os.path.exists(partial):
+        for x in read_jsonl(partial):
+            done[(x["i"], x["s"])] = x["o"]
     prompts = [task.prompt(tok, r, think) for r in rows]
     lens = [len(tok(p, add_special_tokens=False).input_ids) for p in prompts]
     dev = next(model.parameters()).device
-    gen = torch.Generator(device=dev).manual_seed(seed) if temperature > 0 else None
-    outs = [[] for _ in rows]
-    for _ in range(k):
-        for idx in batches_by_length(lens, batch_size, token_budget):
-            for i, o in zip(idx, decode_batch(model, tok, [prompts[i] for i in idx], task, think, None, max_new,
-                                              temperature, gen)):
-                outs[i].append(o["output"].strip())
-    return outs
+    f = open(partial, "a", encoding="utf-8") if partial else None
+    try:
+        for s in range(k):
+            gen = torch.Generator(device=dev).manual_seed(seed * 1000 + s) if temperature > 0 else None
+            for idx in batches_by_length(lens, batch_size, token_budget):
+                if all((i, s) in done for i in idx):
+                    continue
+                if pause.requested():
+                    pause.exit_paused(f"generation, {len(done)} of {len(rows) * k} answers saved to {partial}")
+                for i, o in zip(idx, decode_batch(model, tok, [prompts[i] for i in idx], task, think, None, max_new,
+                                                  temperature, gen)):
+                    done[(i, s)] = o["output"].strip()
+                    if f:
+                        f.write(json.dumps({"i": i, "s": s, "o": done[(i, s)]}, ensure_ascii=False) + "\n")
+                if f:
+                    f.flush()
+    finally:
+        if f:
+            f.close()
+    return [[done[(i, s)] for s in range(k)] for i in range(len(rows))]
 
 
 def prepare(task, night, practice_file=None, replay_file=None, k=4, temperature=0.8, real_frac=0.3, dream_frac=0.25,
@@ -169,9 +189,10 @@ def prepare(task, night, practice_file=None, replay_file=None, k=4, temperature=
     tok = load_tok(base)
     model = load_student(base)
     with Timer() as t:
-        dream_out = _generate(task, model, tok, replay, think, 1, 0.0, batch_size, token_budget, max_new, seed)
+        dream_out = _generate(task, model, tok, replay, think, 1, 0.0, batch_size, token_budget, max_new, seed,
+                              os.path.join(nd, "dreams_partial.jsonl"))
         cand = _generate(task, model, tok, practice, think, k, temperature, batch_size, token_budget, max_new,
-                         1000 * night + seed)
+                         1000 * night + seed, os.path.join(nd, "practice_partial.jsonl"))
     del model
     _free()
     dreams = [{"id": r["id"], "target": o[0], "row": r} for r, o in zip(replay, dream_out) if o and o[0]]
@@ -217,9 +238,21 @@ def train(task, night, out_dir, anchor=0.3, anchor_all=False, lr=2e-4, rank=16, 
     run_dir = os.path.join(task.spec.path("runs"), f"{TAG}-n{night}")
     os.makedirs(run_dir, exist_ok=True)
     meta = T.run(task, run_dir, out_dir, mode="gold", think=think, lr=lr, seed=seed, rank=rank, batch_size=batch_size,
-                 token_budget=token_budget, anchor=anchor, rows=rows, probe=probe)
+                 token_budget=token_budget, anchor=anchor, rows=rows, probe=probe, ckpt_dir=run_dir)
     _free()
     return meta
+
+
+def pending(task, night, adapter):
+    """The next step of a night: prepare, train, morning or done."""
+    nd = night_dir(task, night)
+    if not os.path.exists(os.path.join(nd, "prepare.json")):
+        return "prepare"
+    if not os.path.exists(os.path.join(adapter, "adapter_config.json")):
+        return "train"
+    if not os.path.exists(os.path.join(nd, "gate.json")):
+        return "morning"
+    return "done"
 
 
 def _rates(results):
@@ -238,16 +271,28 @@ def morning(task, night, adapter, sets=None, max_drop=1.0, min_gain=0.0, think=T
     sets = sets or list(task.spec["test_sets"])
     run_dir = os.path.join(task.spec.path("runs"), f"{TAG}-n{night}")
     key = f"{base}|{','.join(sorted(sets))}|{limit}"
+    part_p = os.path.join(night_dir(task, night), "morning_partial.json")
+    part = read_json(part_p, {"base": {}, "new": {}})     # finished sets survive a pause
+
+    def score(which, d, ad):
+        for s in sets:
+            if s in part[which]:
+                continue
+            if pause.requested():
+                pause.exit_paused(f"morning, {sum(map(len, part.values()))} set scores saved to {part_p}")
+            part[which].update(_rates(evaluate(task, d, ad, think=think, sets=[s], batch_size=batch_size,
+                                               token_budget=token_budget, limit=limit)))
+            write_json(part_p, part)
+            _free()
+        return {s: part[which][s] for s in sets}
+
     if key not in st.setdefault("base_evals", {}):
         bdir = os.path.join(paths(task)[0], "base_eval", f"n{night}")
         os.makedirs(bdir, exist_ok=True)
-        st["base_evals"][key] = _rates(evaluate(task, bdir, None, think=think, sets=sets, batch_size=batch_size,
-                                                token_budget=token_budget, limit=limit))
-        _free()
+        st["base_evals"][key] = score("base", bdir, None)
+        write_json(sp, st)
     b = st["base_evals"][key]
-    n = _rates(evaluate(task, run_dir, adapter, think=think, sets=sets, batch_size=batch_size,
-                        token_budget=token_budget, limit=limit))
-    _free()
+    n = score("new", run_dir, adapter)
     g = gate(n, b, max_drop, min_gain)
     out = dict(stage="sleep_morning", time=now(), night=night, base_in=base, adapter=adapter, new=n, base=b, **g,
                max_drop=max_drop, min_gain=min_gain, lora_scale=float(os.environ.get("PANTO_LORA_SCALE", "1")))

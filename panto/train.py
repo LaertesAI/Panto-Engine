@@ -13,6 +13,8 @@ unfreeze K: LoRA on every layer, but only the top K layers learn at first; K mor
        1/ceil(n_layers / K) of the steps (gradual unfreezing, Howard and Ruder 2018). A frozen LoRA B stays at zero,
        so a frozen layer equals the base.
 decision_weight W: cross entropy of the tokens on the "- tool:" line counts W times (the call or none decision).
+ckpt_dir: save LoRA, optimizer, scheduler and step to ckpt_dir/ckpt.pt every ckpt_every_s seconds and on a pause
+       signal (panto.pause), then exit with code 75. A later run with the same rows and settings continues there.
 rows: a list of rows in place of a data file (panto sleep). A row may carry "_target" (its own target text), "_ce"
        (false: no cross entropy, the row trains through the anchor alone, a dream) and "_anchor" (true or false).
 The output layer runs in chunks of 192 positions, so the memory stays bounded on a 6 GB card.
@@ -25,6 +27,7 @@ import time
 import torch
 from torch.utils.checkpoint import checkpoint
 
+from . import pause
 from .gpu import Timer, log_job, peak_mib
 from .io import file_hash, now, read_jsonl, write_json
 from .models import end_text, inner_and_head, load_student, load_tok
@@ -142,9 +145,18 @@ def batch_loss(model, batch, dev, weight, anchor=0.0):
     return loss, n_ce, n_kl
 
 
+def _save_ckpt(path, pm, opt, sched, step, tokens, log, seconds, sig):
+    from peft import get_peft_model_state_dict
+    tmp = path + ".tmp"
+    torch.save(dict(lora=get_peft_model_state_dict(pm), opt=opt.state_dict(), sched=sched.state_dict(), step=step,
+                    tokens=tokens, log=log, seconds=seconds, sig=sig, torch_rng=torch.get_rng_state(),
+                    cuda_rng=torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None), tmp)
+    os.replace(tmp, path)
+
+
 def run(task, run_dir, out_dir, mode="mix", think=True, epochs=1, lr=3e-4, seed=0, weight=0.5, rank=16,
         batch_size=12, token_budget=7000, soft_path=None, data_file=None, probe=0, limit=0, anchor=0.0,
-        anchor_sources=None, targets_file=None, rows=None, layers=None, unfreeze=0, decision_weight=1.0):
+        anchor_sources=None, targets_file=None, rows=None, layers=None, unfreeze=0, decision_weight=1.0, ckpt_dir=None, ckpt_every_s=900):
     from peft import LoraConfig, get_peft_model
     spec = task.spec
     t0 = time.time()
@@ -210,7 +222,24 @@ def run(task, run_dir, out_dir, mode="mix", think=True, epochs=1, lr=3e-4, seed=
     sched = torch.optim.lr_scheduler.LambdaLR(
         opt, lambda s: min(1.0, (s + 1) / warm) * (0.1 + 0.9 * 0.5 * (1 + math.cos(math.pi * min(1.0, s / total)))))
     rng = random.Random(seed)
-    log, step, tokens = [], 0, 0
+    log, step, tokens, prior_s = [], 0, 0, 0.0
+    ck = os.path.join(ckpt_dir, "ckpt.pt") if ckpt_dir else None
+    sig = [len(ex), len(batches), total, lr, seed, rank, anchor, decision_weight, unfreeze]
+    if ck and os.path.exists(ck):
+        from peft import set_peft_model_state_dict
+        c = torch.load(ck, weights_only=False)
+        if c["sig"] != sig:
+            raise SystemExit(f"{ck} belongs to other rows or settings ({c['sig']} against {sig}); delete it to restart")
+        set_peft_model_state_dict(pm, c["lora"])
+        opt.load_state_dict(c["opt"])
+        sched.load_state_dict(c["sched"])
+        step, tokens, log, prior_s = c["step"], c["tokens"], c["log"], c["seconds"]
+        torch.set_rng_state(c["torch_rng"])
+        if c["cuda_rng"] is not None and torch.cuda.is_available():
+            torch.cuda.set_rng_state_all(c["cuda_rng"])
+        print(f"resumed at step {step}/{total} from {ck}", flush=True)
+    done, k, last_save = step, 0, time.time()
+    seg_start = last_save
     torch.cuda.reset_peak_memory_stats()
     print(f"{len(ex)} examples ({aligned} with teacher labels, {replaced} with replaced targets, "
           f"{sum(e['anchor'] for e in ex)} anchored at {anchor}), {len(batches)} batches, {total} steps, mode {mode}, "
@@ -220,6 +249,10 @@ def run(task, run_dir, out_dir, mode="mix", think=True, epochs=1, lr=3e-4, seed=
             bo = list(range(len(batches)))
             rng.shuffle(bo)
             for b in bo:
+                if k < done:                              # batches finished before a pause
+                    k += 1
+                    continue
+                k += 1
                 if unfreeze:
                     st = unfreeze_stage(step, total, n_layers, unfreeze)
                     if st != stage:
@@ -239,6 +272,11 @@ def run(task, run_dir, out_dir, mode="mix", think=True, epochs=1, lr=3e-4, seed=
                     log.append((step, round(float(loss), 4)))
                     print(f"step {step}/{total} loss {float(loss):.4f} {time.time() - t0:.0f} s", flush=True)
                 step += 1
+                if ck and step < total and (pause.requested() or time.time() - last_save > ckpt_every_s):
+                    _save_ckpt(ck, pm, opt, sched, step, tokens, log, prior_s + time.time() - seg_start, sig)
+                    last_save = time.time()
+                    if pause.requested():
+                        pause.exit_paused(f"train at step {step}/{total}, saved to {ck}")
                 if probe and step >= probe:
                     break
             if probe and step >= probe:
@@ -248,8 +286,8 @@ def run(task, run_dir, out_dir, mode="mix", think=True, epochs=1, lr=3e-4, seed=
                 data_hash=file_hash(data_file) if rows_given is None else None, examples=len(ex),
                 dreams=sum(1 for e in ex if not e["ce"]),
                 with_teacher_labels=aligned, batches=len(batches), steps=step, epochs=epochs, lr=lr, seed=seed,
-                kl_weight=weight if mode != "gold" else 0.0, rank=rank, alpha=2 * rank, train_seconds=round(t.s, 1),
-                tokens=tokens, tokens_per_s=round(tokens / max(t.s, 1e-9)),
+                kl_weight=weight if mode != "gold" else 0.0, rank=rank, alpha=2 * rank, train_seconds=round(prior_s + t.s, 1),
+                tokens=tokens, tokens_per_s=round(tokens / max(prior_s + t.s, 1e-9)),
                 trainable_params=sum(p.numel() for p in params), first_loss=log[0][1] if log else None,
                 final_loss=log[-1][1] if log else None, loss_log=log, peak_mib=peak_mib(), anchor=anchor,
                 anchor_sources=sorted(srcs), anchored=sum(e["anchor"] for e in ex),
@@ -262,5 +300,7 @@ def run(task, run_dir, out_dir, mode="mix", think=True, epochs=1, lr=3e-4, seed=
         return meta
     pm.save_pretrained(out_dir)
     write_json(os.path.join(run_dir, "train.json"), meta)
+    if ck and os.path.exists(ck):
+        os.remove(ck)
     log_job(run_dir, "train", time.time() - t0, steps=step)
     return meta
