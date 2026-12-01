@@ -154,7 +154,8 @@ def cmd_train(t, a):
               layers=parse_layers(a.layers), unfreeze=a.unfreeze, decision_weight=a.decision_weight,
               map_every=a.map_every, map_guard=a.map_guard or None, early_stop=a.early_stop,
               stability_lr=a.stability_lr, guard_project=a.guard_project or None,
-              guard_k=a.guard_k, guard_strength=a.guard_strength, guard_side=a.guard_side)
+              guard_k=a.guard_k, guard_strength=a.guard_strength, guard_side=a.guard_side,
+              loop_band=a.loop_band or None, loop_steps=a.loop_steps, loop_lora_rank=a.loop_lora_rank)
 
 
 def cmd_weightmap(t, a):
@@ -394,7 +395,13 @@ def main(argv=None):
                            p.add_argument("--guard-strength", type=float, default=None,
                                           help="1 removes the guard component fully, 0 = off (PANTO_GUARD_STRENGTH)"),
                            p.add_argument("--guard-side", default=None, choices=["left", "right", "both"],
-                                          help="guarded subspace side: left (output), right (input), or both (PANTO_GUARD_SIDE)"))
+                                          help="guarded subspace side: left (output), right (input), or both (PANTO_GUARD_SIDE)"),
+                           p.add_argument("--loop-band", default="",
+                                          help="wrap decoder layers START-END in a zero-init LoopedBand, e.g. 12-15"),
+                           p.add_argument("--loop-steps", type=int, default=2,
+                                          help="number of loop passes for --loop-band (default 2)"),
+                           p.add_argument("--loop-lora-rank", type=int, default=0,
+                                          help="optional per-loop LoopLoRA rank inside --loop-band (0 = off)"))
     p = add("data")
     p.add_argument("--split", choices=["test", "train"], required=True)
     p.add_argument("--seed", type=int, default=1)

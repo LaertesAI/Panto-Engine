@@ -210,7 +210,8 @@ def run(task, run_dir, out_dir, mode="mix", think=True, epochs=1, lr=3e-4, seed=
         batch_size=12, token_budget=7000, soft_path=None, data_file=None, probe=0, limit=0, anchor=0.0,
         anchor_sources=None, targets_file=None, rows=None, layers=None, unfreeze=0, decision_weight=1.0,
         ckpt_dir=None, ckpt_every_s=900, offload_opt=None, map_every=None, map_guard=None, early_stop=False,
-        stability_lr=False, guard_project=None, guard_k=None, guard_strength=None, guard_side=None):
+        stability_lr=False, guard_project=None, guard_k=None, guard_strength=None, guard_side=None,
+        loop_band=None, loop_steps=2, loop_lora_rank=0):
     from peft import LoraConfig, get_peft_model
     spec = task.spec
     t0 = time.time()
@@ -266,7 +267,13 @@ def run(task, run_dir, out_dir, mode="mix", think=True, epochs=1, lr=3e-4, seed=
                      layers_pattern="layers" if layers else None)
     pm = get_peft_model(model, cfg)
     pm.train()
-    params = [p for p in pm.parameters() if p.requires_grad]   # every LoRA tensor; frozen ones get no gradient
+    loop_band_mod = None
+    if loop_band:
+        from .looped import wrap_model_band
+        a_l, b_l = (int(x) for x in str(loop_band).split("-"))
+        loop_band_mod = wrap_model_band(pm, a_l, b_l, max_loops=int(loop_steps), loop_lora_rank=int(loop_lora_rank)).to(dev)
+        print(f"looped band: layers {a_l}-{b_l}, max_loops={loop_steps}, loop_lora_rank={loop_lora_rank}", flush=True)
+    params = [p for p in pm.parameters() if p.requires_grad]   # every LoRA tensor + loop gates/LoRAs
     if offload_opt is None:
         offload_opt = os.environ.get("PANTO_OFFLOAD_OPT", "0") == "1"
     if offload_opt and "PANTO_ANCHOR_CHUNK" not in os.environ:

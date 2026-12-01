@@ -155,6 +155,26 @@ class TestLoopedBandTorch(unittest.TestCase):
         with self.assertRaises(ValueError):
             LoopedBand([_ResMLP(8)], max_loops=2, loop_lora_rank=4, hidden_size=None)
 
+    def test_wrap_model_band_identity_and_weightmap(self):
+        import tempfile
+        from panto.looped import loop_gate_stats, wrap_model_band
+        from panto.weightmap import WeightMapper
+        from tests.test_weightmap import _Toy
+        torch.manual_seed(0)
+        m = _Toy(d=8, r=2, n=4)
+        x = torch.randn(4, 8)
+        with torch.no_grad():
+            y0 = m(x).clone()
+        wrap_model_band(m, 1, 2, max_loops=3, loop_lora_rank=0)
+        with torch.no_grad():
+            y1 = m(x)
+        self.assertTrue(torch.allclose(y0, y1, atol=1e-6))
+        self.assertEqual(len(loop_gate_stats(m)), 1)
+        with tempfile.TemporaryDirectory() as d:
+            wm = WeightMapper(m, d, every=1)
+            snap = wm.snapshot(1)
+            self.assertIn("loop_gates", snap)
+
 
 if __name__ == "__main__":
     unittest.main()

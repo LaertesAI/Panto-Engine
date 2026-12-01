@@ -175,3 +175,20 @@ def loop_gate_stats(model):
         if isinstance(m, LoopedBand):
             stats[name or "root"] = [round(float(a), 6) for a in m.gates.detach()]
     return stats
+
+
+def wrap_model_band(model, start, end, max_loops=2, loop_lora_rank=0):
+    """Replace decoder layers[start:end+1] with a single LoopedBand (bit-exact identity at init)."""
+    base = getattr(model, "base_model", model)
+    base = getattr(base, "model", base)
+    inner = getattr(base, "model", base)
+    layers = getattr(inner, "layers", None)
+    if layers is None or not isinstance(layers, nn.ModuleList):
+        raise ValueError("model has no nn.ModuleList at .model.layers")
+    if start < 0 or end >= len(layers) or start > end:
+        raise ValueError(f"invalid loop band {start}-{end} for {len(layers)} layers")
+    hidden = getattr(getattr(model, "config", None), "hidden_size", None)
+    sub = nn.ModuleList([layers[i] for i in range(start, end + 1)])
+    band = LoopedBand(sub, max_loops=max_loops, gate_init=0.0, loop_lora_rank=loop_lora_rank, hidden_size=hidden)
+    inner.layers = nn.ModuleList([layers[i] for i in range(0, start)] + [band] + [layers[i] for i in range(end + 1, len(layers))])
+    return band

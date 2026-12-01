@@ -246,6 +246,7 @@ class WeightMapper:
         self.mods = lora_modules(model, adapter)
         if not self.mods:
             raise ValueError("no LoRA modules found: weight map needs a PEFT model")
+        self.model = model
         self.every, self.top_sv = max(1, int(every)), top_sv
         self.path = os.path.join(run_dir, "weightmap.jsonl")
         os.makedirs(run_dir, exist_ok=True)
@@ -314,6 +315,10 @@ class WeightMapper:
         line = dict(step=int(step), loss=None if loss is None else round(float(loss), 5), modules=rows)
         if src_totals:
             line["source_grad"] = src_totals
+        from .looped import loop_gate_stats
+        lg = loop_gate_stats(self.model)
+        if lg:
+            line["loop_gates"] = lg
         with open(self.path, "a", encoding="utf-8") as f:
             f.write(json.dumps(line) + "\n")
         self.last_step = step
