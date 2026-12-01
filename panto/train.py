@@ -41,16 +41,22 @@ class PinnedOffloadAdamW:
     """Paper 92: keeps AdamW optimizer states in pinned CPU RAM for LoRA parameters (~0.22% step overhead on PCIe 3.0 x8)."""
 
     def __init__(self, gpu_params, lr=3e-4, weight_decay=0.0):
-        self.gpu_params = list(gpu_params)
+        gp = list(gpu_params)
+        groups = gp if gp and isinstance(gp[0], dict) else [{"params": gp}]   # param groups (stability_lr) or tensors
         pin = torch.cuda.is_available()
-        self.cpu_params = []
-        for p in self.gpu_params:
-            cp = p.detach().to("cpu", dtype=torch.float32)
-            if pin:
-                cp = cp.pin_memory()
-            cp.requires_grad_(True)
-            self.cpu_params.append(cp)
-        self.opt = torch.optim.AdamW(self.cpu_params, lr=lr, weight_decay=weight_decay)
+        self.gpu_params, self.cpu_params, cpu_groups = [], [], []
+        for g in groups:
+            cps = []
+            for p in g["params"]:
+                cp = p.detach().to("cpu", dtype=torch.float32)
+                if pin:
+                    cp = cp.pin_memory()
+                cp.requires_grad_(True)
+                self.gpu_params.append(p)
+                self.cpu_params.append(cp)
+                cps.append(cp)
+            cpu_groups.append({**g, "params": cps})
+        self.opt = torch.optim.AdamW(cpu_groups, lr=lr, weight_decay=weight_decay)
         self.param_groups = self.opt.param_groups
 
     def zero_grad(self, set_to_none=True):
@@ -200,7 +206,8 @@ def _save_ckpt(path, pm, opt, sched, step, tokens, log, seconds, sig):
 def run(task, run_dir, out_dir, mode="mix", think=True, epochs=1, lr=3e-4, seed=0, weight=0.5, rank=16,
         batch_size=12, token_budget=7000, soft_path=None, data_file=None, probe=0, limit=0, anchor=0.0,
         anchor_sources=None, targets_file=None, rows=None, layers=None, unfreeze=0, decision_weight=1.0,
-        ckpt_dir=None, ckpt_every_s=900, offload_opt=None, map_every=None, map_guard=None):
+        ckpt_dir=None, ckpt_every_s=900, offload_opt=None, map_every=None, map_guard=None, early_stop=False,
+        stability_lr=False):
     from peft import LoraConfig, get_peft_model
     spec = task.spec
     t0 = time.time()
@@ -261,7 +268,29 @@ def run(task, run_dir, out_dir, mode="mix", think=True, epochs=1, lr=3e-4, seed=
     if offload_opt and "PANTO_ANCHOR_CHUNK" not in os.environ:
         global ANCHOR_CHUNK
         ANCHOR_CHUNK = min(ANCHOR_CHUNK, 24)
-    opt = PinnedOffloadAdamW(params, lr=lr, weight_decay=0.0) if offload_opt else torch.optim.AdamW(params, lr=lr, weight_decay=0.0)
+    early_stop = bool(early_stop) or os.environ.get("PANTO_EARLY_STOP", "0") == "1"
+    stability_lr = bool(stability_lr) or os.environ.get("PANTO_STABILITY_LR", "0") == "1"
+    if map_every is None:
+        map_every = int(os.environ.get("PANTO_MAP_EVERY", "0") or 0)
+    if (early_stop or stability_lr) and not (map_every and map_every > 0):
+        map_every = 25
+        print("early stop / stability LR need the weight map: map_every set to 25", flush=True)
+    map_guard = map_guard or os.environ.get("PANTO_MAP_GUARD") or None
+    mapper = stopper = stab = None
+    if map_every and map_every > 0:
+        from .weightmap import WeightMapper
+        mapper = WeightMapper(pm, run_dir, every=map_every, guard_dir=map_guard)
+        print(f"weight map: {len(mapper.mods)} LoRA modules every {map_every} steps -> {mapper.path}", flush=True)
+    opt_params = params
+    if early_stop or stability_lr:
+        from .adaptive import PlateauStopper, StabilityLR
+        if early_stop:
+            stopper = PlateauStopper()
+        if stability_lr:
+            stab = StabilityLR()
+            opt_params = StabilityLR.param_groups(mapper.mods, params)   # one group per module: true per-module LR
+    opt = (PinnedOffloadAdamW(opt_params, lr=lr, weight_decay=0.0) if offload_opt
+           else torch.optim.AdamW(opt_params, lr=lr, weight_decay=0.0))
     total = len(batches) * epochs
     stage = None
     if unfreeze:
@@ -274,6 +303,8 @@ def run(task, run_dir, out_dir, mode="mix", think=True, epochs=1, lr=3e-4, seed=
     log, step, tokens, prior_s = [], 0, 0, 0.0
     ck = os.path.join(ckpt_dir, "ckpt.pt") if ckpt_dir else None
     sig = [len(ex), len(batches), total, lr, seed, rank, anchor, decision_weight, unfreeze]
+    if stability_lr:
+        sig.append("stability_lr")                        # other optimizer layout (param group per module)
     if ck and os.path.exists(ck):
         from peft import set_peft_model_state_dict
         c = torch.load(ck, weights_only=False)
@@ -287,14 +318,7 @@ def run(task, run_dir, out_dir, mode="mix", think=True, epochs=1, lr=3e-4, seed=
         if c["cuda_rng"] is not None and torch.cuda.is_available():
             torch.cuda.set_rng_state_all(c["cuda_rng"])
         print(f"resumed at step {step}/{total} from {ck}", flush=True)
-    if map_every is None:
-        map_every = int(os.environ.get("PANTO_MAP_EVERY", "0") or 0)
-    map_guard = map_guard or os.environ.get("PANTO_MAP_GUARD") or None
-    mapper = None
-    if map_every and map_every > 0:
-        from .weightmap import WeightMapper
-        mapper = WeightMapper(pm, run_dir, every=map_every, guard_dir=map_guard)
-        print(f"weight map: {len(mapper.mods)} LoRA modules every {map_every} steps -> {mapper.path}", flush=True)
+    early_stopped_at = None
     done, k, last_save = step, 0, time.time()
     seg_start = last_save
     torch.cuda.reset_peak_memory_stats()
@@ -323,7 +347,11 @@ def run(task, run_dir, out_dir, mode="mix", think=True, epochs=1, lr=3e-4, seed=
                 if mapper:
                     mapper.after_backward()
                 torch.nn.utils.clip_grad_norm_([p for p in params if p.grad is not None], 1.0)
-                opt.step()
+                if stab:
+                    with stab.scaled_lr(opt):
+                        opt.step()
+                else:
+                    opt.step()
                 sched.step()
                 opt.zero_grad(set_to_none=True)
                 tokens += sum(len(e["ids"]) for e in batch)
@@ -332,7 +360,13 @@ def run(task, run_dir, out_dir, mode="mix", think=True, epochs=1, lr=3e-4, seed=
                     print(f"step {step}/{total} loss {float(loss):.4f} {time.time() - t0:.0f} s", flush=True)
                 step += 1
                 if mapper and mapper.due(step):
-                    mapper.snapshot(step, loss)
+                    snap = mapper.snapshot(step, loss)
+                    if stab:
+                        stab.update(snap)
+                    if stopper and step < total and stopper.update(snap, total):
+                        early_stopped_at = step
+                        print(f"early stop at step {step}/{total}: {stopper.reason}", flush=True)
+                        break
                 if ck and step < total and (pause.requested() or time.time() - last_save > ckpt_every_s):
                     _save_ckpt(ck, pm, opt, sched, step, tokens, log, prior_s + time.time() - seg_start, sig)
                     last_save = time.time()
@@ -340,7 +374,7 @@ def run(task, run_dir, out_dir, mode="mix", think=True, epochs=1, lr=3e-4, seed=
                         pause.exit_paused(f"train at step {step}/{total}, saved to {ck}")
                 if probe and step >= probe:
                     break
-            if probe and step >= probe:
+            if (probe and step >= probe) or early_stopped_at is not None:
                 break
     if mapper and mapper.last_step != step:
         mapper.snapshot(step, log[-1][1] if log else None)
@@ -355,7 +389,10 @@ def run(task, run_dir, out_dir, mode="mix", think=True, epochs=1, lr=3e-4, seed=
                 final_loss=log[-1][1] if log else None, loss_log=log, peak_mib=peak_mib(), anchor=anchor,
                 anchor_sources=sorted(srcs), anchored=sum(e["anchor"] for e in ex),
                 targets_file=os.path.basename(targets_file) if targets_file else None, replaced_targets=replaced,
-                layers=sorted(layers) if layers else None, unfreeze=unfreeze, decision_weight=decision_weight)
+                layers=sorted(layers) if layers else None, unfreeze=unfreeze, decision_weight=decision_weight,
+                planned_steps=total, early_stop=early_stop, early_stopped_at=early_stopped_at,
+                early_stop_reason=stopper.reason if stopper else None, stability_lr=stability_lr,
+                stability_lr_last=stab.summary() if stab else None, map_every=map_every or 0)
     if probe:
         meta["probe"] = True
         meta["est_epoch_s"] = round(sum(len(e["ids"]) for e in ex) / max(1, meta["tokens_per_s"]))
