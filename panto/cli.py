@@ -153,7 +153,8 @@ def cmd_train(t, a):
               data_file=os.path.join(t.spec.path("data"), a.data) if a.data else None,
               layers=parse_layers(a.layers), unfreeze=a.unfreeze, decision_weight=a.decision_weight,
               map_every=a.map_every, map_guard=a.map_guard or None, early_stop=a.early_stop,
-              stability_lr=a.stability_lr)
+              stability_lr=a.stability_lr, guard_project=a.guard_project or None,
+              guard_k=a.guard_k, guard_strength=a.guard_strength)
 
 
 def cmd_weightmap(t, a):
@@ -384,7 +385,14 @@ def main(argv=None):
                                           help="stop when the weight map plateaus (PANTO_EARLY_STOP=1, needs the map)"),
                            p.add_argument("--stability-lr", action="store_true",
                                           help="lower the LR of modules whose direction keeps turning "
-                                               "(PANTO_STABILITY_LR=1, needs the map)"))
+                                               "(PANTO_STABILITY_LR=1, needs the map)"),
+                           p.add_argument("--guard-project", default="",
+                                          help="adapter folder whose top output directions training must not change "
+                                               "(PANTO_GUARD_PROJECT)"),
+                           p.add_argument("--guard-k", type=int, default=None,
+                                          help="guarded directions per module (PANTO_GUARD_K, default 4)"),
+                           p.add_argument("--guard-strength", type=float, default=None,
+                                          help="1 removes the guard component fully, 0 = off (PANTO_GUARD_STRENGTH)"))
     p = add("data")
     p.add_argument("--split", choices=["test", "train"], required=True)
     p.add_argument("--seed", type=int, default=1)

@@ -221,7 +221,8 @@ def guard_bases(guard_dir, k=GUARD_K, device="cpu"):
     import torch
     from safetensors.torch import load_file
     sd = load_file(os.path.join(guard_dir, "adapter_model.safetensors"), device=str(device))
-    cfg = json.load(open(os.path.join(guard_dir, "adapter_config.json"), encoding="utf-8"))
+    with open(os.path.join(guard_dir, "adapter_config.json"), encoding="utf-8") as f:
+        cfg = json.load(f)
     scale = cfg.get("lora_alpha", 1) / max(1, cfg.get("r", 1))
     pairs = {}
     for name, t in sd.items():
@@ -239,7 +240,8 @@ def guard_bases(guard_dir, k=GUARD_K, device="cpu"):
 
 
 class WeightMapper:
-    def __init__(self, model, run_dir, every=50, guard_dir=None, adapter="default", top_sv=TOP_SV):
+    def __init__(self, model, run_dir, every=50, guard_dir=None, adapter="default", top_sv=TOP_SV, guard=None):
+        """guard: {key: Ug} bases to use in place of loading guard_dir (shared with a GuardProjector)."""
         import torch
         self.mods = lora_modules(model, adapter)
         if not self.mods:
@@ -251,7 +253,10 @@ class WeightMapper:
         self.gsum = {k: torch.zeros((), device=dev) for k in self.mods}
         self.src_gsum = {}
         self.prev_u = {}
-        self.guard = guard_bases(guard_dir, device=dev) if guard_dir else {}
+        if guard is not None:
+            self.guard = {k: v.to(dev) for k, v in guard.items()}
+        else:
+            self.guard = guard_bases(guard_dir, device=dev) if guard_dir else {}
         self.last_step = None
 
     def after_backward(self, sources=None):
