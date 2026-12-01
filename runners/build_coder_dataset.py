@@ -65,51 +65,83 @@ def load_local_datasets(local_root, max_rows=2000):
     return out
 
 
+def _hf_iter(dataset, config, split, limit):
+    """Iterate HuggingFace dataset rows via `datasets` if installed, else pure-stdlib Datasets Server API."""
+    try:
+        from datasets import load_dataset
+        ds = load_dataset(dataset, config, split=split, streaming=True) if config else load_dataset(dataset, split=split, streaming=True)
+        for i, row in enumerate(ds):
+            if i >= limit:
+                break
+            yield row
+        return
+    except ImportError:
+        pass
+    import urllib.parse
+    import urllib.request
+    offset, page = 0, 100
+    while offset < limit:
+        length = min(page, limit - offset)
+        params = {"dataset": dataset, "split": split, "offset": offset, "length": length}
+        if config:
+            params["config"] = config
+        else:
+            params["config"] = "default"
+        url = "https://datasets-server.huggingface.co/rows?" + urllib.parse.urlencode(params)
+        req = urllib.request.Request(url, headers={"User-Agent": "laertes-panto/1.0"})
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        rows = data.get("rows") or []
+        if not rows:
+            break
+        for item in rows:
+            yield item.get("row", {})
+        offset += len(rows)
+        if len(rows) < length:
+            break
+
+
 def load_hf_commitpack(limit=4000, langs=("python", "rust", "javascript", "typescript")):
-    from datasets import load_dataset
     out = []
     per_lang = max(1, limit // len(langs))
     for lang in langs:
         try:
-            ds = load_dataset("bigcode/commitpackft", lang, split="train", streaming=True)
+            stream = _hf_iter("bigcode/commitpackft", lang, "train", per_lang * 2)
+            n = 0
+            for row in stream:
+                msg = (row.get("message") or row.get("subject") or "").strip()
+                old = (row.get("old_contents") or "").strip()
+                new = (row.get("new_contents") or "").strip()
+                if not msg or not new or len(old) + len(new) > 6000:
+                    continue
+                prompt = f"Language: {lang}\nTask: {msg}\n\nCurrent code:\n```{lang}\n{old}\n```\nReturn the updated code."
+                if _has_secret(prompt) or _has_secret(new):
+                    continue
+                out.append({"id": _row_id(prompt, new), "source": f"commitpackft:{lang}", "prompt": prompt, "target": new})
+                n += 1
+                if n >= per_lang:
+                    break
         except Exception as e:
             print(f"[WARN] commitpackft/{lang} skipped: {e}", flush=True)
             continue
-        n = 0
-        for row in ds:
-            msg = (row.get("message") or row.get("subject") or "").strip()
-            old = (row.get("old_contents") or "").strip()
-            new = (row.get("new_contents") or "").strip()
-            if not msg or not new or len(old) + len(new) > 6000:
-                continue
-            prompt = f"Language: {lang}\nTask: {msg}\n\nCurrent code:\n```{lang}\n{old}\n```\nReturn the updated code."
-            if _has_secret(prompt) or _has_secret(new):
-                continue
-            out.append({"id": _row_id(prompt, new), "source": f"commitpackft:{lang}", "prompt": prompt, "target": new})
-            n += 1
-            if n >= per_lang:
-                break
     return out
 
 
 def load_hf_codefeedback(limit=3000):
-    from datasets import load_dataset
     out = []
     try:
-        ds = load_dataset("m-a-p/CodeFeedback-Filtered-Instruction", split="train", streaming=True)
+        for row in _hf_iter("m-a-p/CodeFeedback-Filtered-Instruction", None, "train", limit * 2):
+            prompt = (row.get("query") or "").strip()
+            target = (row.get("answer") or "").strip()
+            if len(prompt) < 16 or len(target) < 20 or len(prompt) + len(target) > 6000:
+                continue
+            if _has_secret(prompt) or _has_secret(target):
+                continue
+            out.append({"id": _row_id(prompt, target), "source": "codefeedback", "prompt": prompt, "target": target})
+            if len(out) >= limit:
+                break
     except Exception as e:
         print(f"[WARN] CodeFeedback skipped: {e}", flush=True)
-        return out
-    for row in ds:
-        prompt = (row.get("query") or "").strip()
-        target = (row.get("answer") or "").strip()
-        if len(prompt) < 16 or len(target) < 20 or len(prompt) + len(target) > 6000:
-            continue
-        if _has_secret(prompt) or _has_secret(target):
-            continue
-        out.append({"id": _row_id(prompt, target), "source": "codefeedback", "prompt": prompt, "target": target})
-        if len(out) >= limit:
-            break
     return out
 
 

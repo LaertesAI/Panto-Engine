@@ -85,27 +85,55 @@ def synth_code_secrets(rng, n=600):
     return rows
 
 
+def _hf_iter(dataset, config, split, limit):
+    try:
+        from datasets import load_dataset
+        ds = load_dataset(dataset, config, split=split, streaming=True) if config else load_dataset(dataset, split=split, streaming=True)
+        for i, row in enumerate(ds):
+            if i >= limit:
+                break
+            yield row
+        return
+    except ImportError:
+        pass
+    import urllib.parse
+    import urllib.request
+    offset, page = 0, 100
+    while offset < limit:
+        length = min(page, limit - offset)
+        params = {"dataset": dataset, "config": config or "default", "split": split, "offset": offset, "length": length}
+        url = "https://datasets-server.huggingface.co/rows?" + urllib.parse.urlencode(params)
+        req = urllib.request.Request(url, headers={"User-Agent": "laertes-panto/1.0"})
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        rows = data.get("rows") or []
+        if not rows:
+            break
+        for item in rows:
+            yield item.get("row", {})
+        offset += len(rows)
+        if len(rows) < length:
+            break
+
+
 def load_hf_ai4privacy(limit=4000, langs=("de", "en")):
-    from datasets import load_dataset
     out = []
     try:
-        ds = load_dataset("ai4privacy/pii-masking-400k", split="train", streaming=True)
+        for row in _hf_iter("ai4privacy/pii-masking-400k", None, "train", limit * 3):
+            lang = (row.get("language") or "").lower()
+            if langs and lang not in langs:
+                continue
+            text = (row.get("source_text") or "").strip()
+            mask = row.get("privacy_mask") or []
+            if not text or len(text) > 2500:
+                continue
+            spans = [{"text": m["value"], "type": str(m["label"]).upper()} for m in mask if isinstance(m, dict) and m.get("value")]
+            target = json.dumps(spans, ensure_ascii=False)
+            out.append({"id": _row_id(text, target), "source": f"ai4privacy:{lang}", "prompt": text, "target": target})
+            if len(out) >= limit:
+                break
     except Exception as e:
         print(f"[WARN] ai4privacy skipped: {e}", flush=True)
-        return out
-    for row in ds:
-        lang = (row.get("language") or "").lower()
-        if langs and lang not in langs:
-            continue
-        text = (row.get("source_text") or "").strip()
-        mask = row.get("privacy_mask") or []
-        if not text or len(text) > 2500:
-            continue
-        spans = [{"text": m["value"], "type": str(m["label"]).upper()} for m in mask if isinstance(m, dict) and m.get("value")]
-        target = json.dumps(spans, ensure_ascii=False)
-        out.append({"id": _row_id(text, target), "source": f"ai4privacy:{lang}", "prompt": text, "target": target})
-        if len(out) >= limit:
-            break
     return out
 
 
