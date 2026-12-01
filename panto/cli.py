@@ -150,7 +150,17 @@ def cmd_train(t, a):
               anchor_sources=[x for x in a.anchor_sources.split(",") if x],
               targets_file=os.path.join(t.spec.path("data"), a.targets) if a.targets else None,
               data_file=os.path.join(t.spec.path("data"), a.data) if a.data else None,
-              layers=parse_layers(a.layers), unfreeze=a.unfreeze, decision_weight=a.decision_weight)
+              layers=parse_layers(a.layers), unfreeze=a.unfreeze, decision_weight=a.decision_weight,
+              map_every=a.map_every, map_guard=a.map_guard or None)
+
+
+def cmd_weightmap(t, a):
+    from . import weightmap
+    s = weightmap.run_analysis(_run_dir(t, a.run))
+    print(f"{s['modules']} modules, {s['snapshots']} snapshots, plateau at step {s['plateau_step']}", flush=True)
+    for h in s["hotspots"][:5]:
+        print(f"  {h['module']:<18} {100 * h['share']:5.1f} %  erank {h['erank']}  top1 {h['top1']}", flush=True)
+    print(f"suggest --layers {s['suggest']['layers']} ({100 * s['suggest']['layers_cover']:.0f} % of the change)", flush=True)
 
 
 def cmd_sleep(t, a):
@@ -344,7 +354,11 @@ def main(argv=None):
                            p.add_argument("--unfreeze", type=int, default=0,
                                           help="gradual unfreezing: top K layers learn first, K more per stage"),
                            p.add_argument("--decision-weight", type=float, default=1.0,
-                                          help="weight of the cross entropy on the '- tool:' line"))
+                                          help="weight of the cross entropy on the '- tool:' line"),
+                           p.add_argument("--map-every", type=int, default=None,
+                                          help="write a weight map line every N steps (PANTO_MAP_EVERY), 0 = off"),
+                           p.add_argument("--map-guard", default="",
+                                          help="adapter folder whose top directions the weight map watches"))
     p = add("data")
     p.add_argument("--split", choices=["test", "train"], required=True)
     p.add_argument("--seed", type=int, default=1)
@@ -420,6 +434,7 @@ def main(argv=None):
     p = add("export", run)
     p.add_argument("--out", required=True)
     add("runs")
+    add("weightmap", run)
     sub.add_parser("selftest")
     a = ap.parse_args(argv)
     if a.cmd == "selftest":

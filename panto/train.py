@@ -200,7 +200,7 @@ def _save_ckpt(path, pm, opt, sched, step, tokens, log, seconds, sig):
 def run(task, run_dir, out_dir, mode="mix", think=True, epochs=1, lr=3e-4, seed=0, weight=0.5, rank=16,
         batch_size=12, token_budget=7000, soft_path=None, data_file=None, probe=0, limit=0, anchor=0.0,
         anchor_sources=None, targets_file=None, rows=None, layers=None, unfreeze=0, decision_weight=1.0,
-        ckpt_dir=None, ckpt_every_s=900, offload_opt=None):
+        ckpt_dir=None, ckpt_every_s=900, offload_opt=None, map_every=None, map_guard=None):
     from peft import LoraConfig, get_peft_model
     spec = task.spec
     t0 = time.time()
@@ -287,6 +287,14 @@ def run(task, run_dir, out_dir, mode="mix", think=True, epochs=1, lr=3e-4, seed=
         if c["cuda_rng"] is not None and torch.cuda.is_available():
             torch.cuda.set_rng_state_all(c["cuda_rng"])
         print(f"resumed at step {step}/{total} from {ck}", flush=True)
+    if map_every is None:
+        map_every = int(os.environ.get("PANTO_MAP_EVERY", "0") or 0)
+    map_guard = map_guard or os.environ.get("PANTO_MAP_GUARD") or None
+    mapper = None
+    if map_every and map_every > 0:
+        from .weightmap import WeightMapper
+        mapper = WeightMapper(pm, run_dir, every=map_every, guard_dir=map_guard)
+        print(f"weight map: {len(mapper.mods)} LoRA modules every {map_every} steps -> {mapper.path}", flush=True)
     done, k, last_save = step, 0, time.time()
     seg_start = last_save
     torch.cuda.reset_peak_memory_stats()
@@ -312,6 +320,8 @@ def run(task, run_dir, out_dir, mode="mix", think=True, epochs=1, lr=3e-4, seed=
                 with torch.autocast("cuda", dtype=torch.bfloat16):
                     loss, n_ce, n_kl = batch_loss(pm, batch, dev, weight if mode != "gold" else 0.0, anchor)
                 loss.backward()
+                if mapper:
+                    mapper.after_backward()
                 torch.nn.utils.clip_grad_norm_([p for p in params if p.grad is not None], 1.0)
                 opt.step()
                 sched.step()
@@ -321,6 +331,8 @@ def run(task, run_dir, out_dir, mode="mix", think=True, epochs=1, lr=3e-4, seed=
                     log.append((step, round(float(loss), 4)))
                     print(f"step {step}/{total} loss {float(loss):.4f} {time.time() - t0:.0f} s", flush=True)
                 step += 1
+                if mapper and mapper.due(step):
+                    mapper.snapshot(step, loss)
                 if ck and step < total and (pause.requested() or time.time() - last_save > ckpt_every_s):
                     _save_ckpt(ck, pm, opt, sched, step, tokens, log, prior_s + time.time() - seg_start, sig)
                     last_save = time.time()
@@ -330,6 +342,8 @@ def run(task, run_dir, out_dir, mode="mix", think=True, epochs=1, lr=3e-4, seed=
                     break
             if probe and step >= probe:
                 break
+    if mapper and mapper.last_step != step:
+        mapper.snapshot(step, log[-1][1] if log else None)
     meta = dict(stage="train", time=now(), mode=mode, think=think, base=spec["student"], teacher=spec.get("teacher"),
                 data_file=os.path.basename(data_file) if rows_given is None else rows_given,
                 data_hash=file_hash(data_file) if rows_given is None else None, examples=len(ex),
