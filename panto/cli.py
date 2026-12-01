@@ -154,7 +154,7 @@ def cmd_train(t, a):
               layers=parse_layers(a.layers), unfreeze=a.unfreeze, decision_weight=a.decision_weight,
               map_every=a.map_every, map_guard=a.map_guard or None, early_stop=a.early_stop,
               stability_lr=a.stability_lr, guard_project=a.guard_project or None,
-              guard_k=a.guard_k, guard_strength=a.guard_strength)
+              guard_k=a.guard_k, guard_strength=a.guard_strength, guard_side=a.guard_side)
 
 
 def cmd_weightmap(t, a):
@@ -392,7 +392,9 @@ def main(argv=None):
                            p.add_argument("--guard-k", type=int, default=None,
                                           help="guarded directions per module (PANTO_GUARD_K, default 4)"),
                            p.add_argument("--guard-strength", type=float, default=None,
-                                          help="1 removes the guard component fully, 0 = off (PANTO_GUARD_STRENGTH)"))
+                                          help="1 removes the guard component fully, 0 = off (PANTO_GUARD_STRENGTH)"),
+                           p.add_argument("--guard-side", default=None, choices=["left", "right", "both"],
+                                          help="guarded subspace side: left (output), right (input), or both (PANTO_GUARD_SIDE)"))
     p = add("data")
     p.add_argument("--split", choices=["test", "train"], required=True)
     p.add_argument("--seed", type=int, default=1)

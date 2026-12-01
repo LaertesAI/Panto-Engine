@@ -210,7 +210,7 @@ def run(task, run_dir, out_dir, mode="mix", think=True, epochs=1, lr=3e-4, seed=
         batch_size=12, token_budget=7000, soft_path=None, data_file=None, probe=0, limit=0, anchor=0.0,
         anchor_sources=None, targets_file=None, rows=None, layers=None, unfreeze=0, decision_weight=1.0,
         ckpt_dir=None, ckpt_every_s=900, offload_opt=None, map_every=None, map_guard=None, early_stop=False,
-        stability_lr=False, guard_project=None, guard_k=None, guard_strength=None):
+        stability_lr=False, guard_project=None, guard_k=None, guard_strength=None, guard_side=None):
     from peft import LoraConfig, get_peft_model
     spec = task.spec
     t0 = time.time()
@@ -327,11 +327,12 @@ def run(task, run_dir, out_dir, mode="mix", think=True, epochs=1, lr=3e-4, seed=
     guard_k = int(guard_k if guard_k is not None else os.environ.get("PANTO_GUARD_K", "4") or 4)
     guard_strength = float(guard_strength if guard_strength is not None
                            else os.environ.get("PANTO_GUARD_STRENGTH", "1.0") or 1.0)
+    guard_side = guard_side or os.environ.get("PANTO_GUARD_SIDE", "left") or "left"
     gproj = None
     if guard_project and guard_strength > 0:
         from .guardproj import GuardProjector, same_dir
         gproj = GuardProjector(pm, guard_dir=guard_project, k=guard_k, strength=guard_strength,
-                               project_weights=True, opt=opt)
+                               project_weights=True, opt=opt, side=guard_side)
         if mapper and same_dir(map_guard, guard_project):
             mapper.guard = gproj.bases
         print(f"guard projection: {len(gproj.mods)} LoRA modules kept out of the top {guard_k} output directions of "

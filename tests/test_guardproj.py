@@ -263,6 +263,32 @@ class TestGuardProjTraining(unittest.TestCase):
         self.assertLess(res[True], 1e-4)
         self.assertGreater(res[False], 1e-2)
 
+    def test_right_side_and_both_projection(self):
+        from panto.guardproj import GuardProjector
+        from panto.weightmap import lora_modules, lowrank_svd
+        torch.manual_seed(9)
+        guard_model = _Toy(r=4)
+        xa, ya = _task(15)
+        _train(guard_model, xa, ya, steps=60)
+        u_b, v_b = {}, {}
+        for k, (A, B, sc) in lora_modules(guard_model).items():
+            U, _, V = lowrank_svd(B, A, sc)
+            u_b[k], v_b[k] = U[:, :2], V[:, :2]
+        # Right-only keeps delta @ Vg near 0
+        m_r = _Toy(r=4)
+        gp_r = GuardProjector(m_r, right_bases=v_b, k=2, strength=1.0, project_weights=True, side="right")
+        xb, yb = _task(77)
+        _train(m_r, xb, yb, steps=50, gp=gp_r)
+        self.assertLess(max(gp_r.overlap().values()), 1e-5)
+        # Both keeps both Ug^T delta and delta Vg near 0
+        m_b = _Toy(r=4)
+        gp_b = GuardProjector(m_b, bases=u_b, right_bases=v_b, k=2, strength=1.0, project_weights=True, side="both")
+        _train(m_b, xb, yb, steps=50, gp=gp_b)
+        self.assertLess(max(gp_b.overlap().values()), 1e-5)
+        for k, m in gp_b.mods.items():
+            D = m["B"].detach().float() @ m["A"].detach().float()
+            self.assertLess(float((D @ m["Vg"]).norm()) / max(1e-8, float(D.norm())), 1e-4)
+
 
 if __name__ == "__main__":
     unittest.main()
