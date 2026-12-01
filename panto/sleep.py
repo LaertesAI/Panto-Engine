@@ -105,6 +105,60 @@ def bank_add(bank, seen, row, target, night):
     return True
 
 
+def compact_bank(bank, max_per_id=2):
+    """Keep at most max_per_id newest entries per row id so bank.jsonl stays bounded across many nights."""
+    if max_per_id <= 0:
+        return list(bank)
+    counts = {}
+    kept = []
+    for entry in reversed(bank):
+        rid = entry["id"]
+        c = counts.get(rid, 0)
+        if c < max_per_id:
+            kept.append(entry)
+            counts[rid] = c + 1
+    kept.reverse()
+    return kept
+
+
+def select_replay(replay, practice_ids, bank, n, seed):
+    """Forgetting-aware replay selection: prefer rows outside practice_ids and under-represented in bank."""
+    rng = random.Random(seed)
+    pool = [r for r in replay if r["id"] not in practice_ids] or list(replay)
+    bank_ids = {b["id"] for b in bank}
+    # Rows not yet mastered in bank get priority 0, mastered rows priority 1; shuffle within each tier.
+    cold = [r for r in pool if r["id"] not in bank_ids]
+    warm = [r for r in pool if r["id"] in bank_ids]
+    rng.shuffle(cold)
+    rng.shuffle(warm)
+    return (cold + warm)[:n]
+
+
+def prune_old_bases(cache_tag_dir, keep_base, keep_last=2):
+    """Remove old merged base_n* / base_goal_r* folders beyond keep_last most recent (never removing keep_base)."""
+    import shutil
+    if not os.path.isdir(cache_tag_dir):
+        return []
+    keep_abs = os.path.abspath(keep_base) if keep_base else ""
+    dirs = []
+    for name in os.listdir(cache_tag_dir):
+        p = os.path.join(cache_tag_dir, name)
+        if os.path.isdir(p) and (name.startswith("base_n") or name.startswith("base_goal_r")):
+            dirs.append((os.path.getmtime(p), p))
+    dirs.sort(reverse=True)
+    removed = []
+    kept = 0
+    for _, p in dirs:
+        if os.path.abspath(p) == keep_abs:
+            continue
+        if kept < keep_last:
+            kept += 1
+            continue
+        shutil.rmtree(p, ignore_errors=True)
+        removed.append(p)
+    return removed
+
+
 def mix_rows(bank, practice, dreams, real_frac, dream_frac, seed):
     """Training rows of one night: every bank entry, real gold rows and dreams.
     real rows = real_frac of the non dream rows, dreams = dream_frac of all rows (both rounded, capped by supply)."""
@@ -177,15 +231,14 @@ def prepare(task, night, practice_file=None, replay_file=None, k=4, temperature=
     practice, drop_p = drop_test_rows(practice, ids, texts)
     replay, drop_r = drop_test_rows(replay, ids, texts)
     pids = {r["id"] for r in practice}
-    replay = [r for r in replay if r["id"] not in pids] or replay      # old tools: rows outside the practice set
     if practice_limit:
         practice = rng.sample(practice, min(practice_limit, len(practice)))
     _, _, bp = paths(task)
-    bank = read_jsonl(bp) if os.path.exists(bp) else []
+    bank = compact_bank(read_jsonl(bp)) if os.path.exists(bp) else []
     n_bank0 = len(bank)
     # dreams: enough rows for dream_frac of the largest mix this night can build
     need = round(dream_frac / (1 - dream_frac) * (n_bank0 + len(practice) * (1 + real_frac / (1 - real_frac))))
-    replay = rng.sample(replay, min(replay_limit or need, len(replay)))
+    replay = select_replay(replay, pids, bank, replay_limit or need, 1000 * night + seed)
     tok = load_tok(base)
     model = load_student(base)
     with Timer() as t:
@@ -234,7 +287,8 @@ def night_base(task, night):
 def train(task, night, out_dir, anchor=0.3, anchor_all=False, lr=2e-4, rank=16, batch_size=8, token_budget=4500,
           seed=0, think=True, probe=0):
     from . import train as T
-    rows = read_jsonl(os.path.join(night_dir(task, night), "train_rows.jsonl"))
+    nd = night_dir(task, night)
+    rows = read_jsonl(os.path.join(nd, "train_rows.jsonl"))
     if anchor <= 0 and any(r.get("_ce") is False for r in rows):
         raise SystemExit("dreams train through the anchor alone: set --anchor above 0")
     if anchor_all:
@@ -243,8 +297,11 @@ def train(task, night, out_dir, anchor=0.3, anchor_all=False, lr=2e-4, rank=16, 
     task.spec["student"] = night_base(task, night)
     run_dir = os.path.join(task.spec.path("runs"), f"{TAG}-n{night}")
     os.makedirs(run_dir, exist_ok=True)
+    act_p = os.path.join(nd, "act_guard.pt")
+    guard_act = act_p if os.path.exists(act_p) else None
     meta = T.run(task, run_dir, out_dir, mode="gold", think=think, lr=lr, seed=seed, rank=rank, batch_size=batch_size,
-                 token_budget=token_budget, anchor=anchor, rows=rows, probe=probe, ckpt_dir=run_dir)
+                 token_budget=token_budget, anchor=anchor, rows=rows, probe=probe, ckpt_dir=run_dir,
+                 guard_act=guard_act)
     _free()
     return meta
 
@@ -322,6 +379,7 @@ def morning(task, night, adapter, sets=None, max_drop=1.0, min_gain=0.0, think=T
         _free()
         st["base"] = nb
         st["base_evals"][f"{nb}|{','.join(sorted(sets))}|{limit}"] = n
+        prune_old_bases(os.path.join(task.spec.path("cache"), TAG), nb, keep_last=2)
     out["base_out"] = st["base"]
     st["night"] = max(st["night"], night)
     st["history"].append({k: out[k] for k in ("night", "base_in", "base_out", "released", "worst", "mean", "delta")})

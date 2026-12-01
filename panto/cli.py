@@ -20,6 +20,7 @@
   panto edit TASK --run ID --plan rome|memit|steer|arith        direct weight edits at "- tool:", gated on dev
   panto attribute TASK --run ID [--samples 2000]  neurons and layers behind the wrong "none" at "- tool:" (reads only)
   panto live TASK --run ID '{"op": ...}'  append a weight edit that the running training applies between two steps
+  panto rankprune TASK --run ID           per-module rank pruning of the adapter to --energy (run id <ID>-rp90)
   panto runs TASK                         table of all runs
   panto selftest                          the unit tests of the engine
 The run id "base" means the student without adapter.
@@ -179,7 +180,40 @@ def cmd_train(t, a):
               exclude_ids=_exclude(t, a),
               auto=dict(every=a.auto_edit, plan=a.auto_plan, k=a.auto_k, n_rows=a.auto_rows, seed=a.seed)
               if a.auto_edit else None,
-              layers=parse_layers(a.layers), unfreeze=a.unfreeze, decision_weight=a.decision_weight)
+              layers=parse_layers(a.layers), unfreeze=a.unfreeze, decision_weight=a.decision_weight,
+              map_every=a.map_every, map_guard=a.map_guard or None, early_stop=a.early_stop,
+              stability_lr=a.stability_lr, guard_project=a.guard_project or None,
+              guard_k=a.guard_k, guard_strength=a.guard_strength, guard_side=a.guard_side,
+              guard_act=a.guard_act or None,
+              loop_band=a.loop_band or None, loop_steps=a.loop_steps, loop_lora_rank=a.loop_lora_rank)
+
+
+def cmd_weightmap(t, a):
+    from . import weightmap
+    s = weightmap.run_analysis(_run_dir(t, a.run))
+    print(f"{s['modules']} modules, {s['snapshots']} snapshots, plateau at step {s['plateau_step']}", flush=True)
+    for h in s["hotspots"][:5]:
+        print(f"  {h['module']:<18} {100 * h['share']:5.1f} %  erank {h['erank']}  top1 {h['top1']}", flush=True)
+    print(f"suggest --layers {s['suggest']['layers']} ({100 * s['suggest']['layers_cover']:.0f} % of the change)", flush=True)
+
+
+def cmd_rankprune(t, a):
+    from . import rankprune
+    rd = _run_dir(t, a.run)
+    src = _adapter(t, a.run)
+    if src is None:
+        sys.exit("the base run has no adapter to prune")
+    out = os.path.expanduser(a.out) if a.out else os.path.join(
+        _cache(t, f"{a.run}-rp{round(100 * a.energy)}"), "adapter")
+    wm = os.path.join(rd, "weightmap_summary.json")
+    wm = wm if os.path.exists(wm) and not a.no_map else None
+    s = rankprune.prune_adapter(src, out, energy=a.energy, min_rank=a.min_rank, weightmap_summary=wm,
+                                protect_energy=a.protect_energy)
+    s["weightmap_summary"] = wm
+    write_json(os.path.join(rd, "rankprune.json"), s)
+    print(f"{s['modules']} modules: rank {s['old_rank']} -> mean {s['mean_rank']}, "
+          f"{s['file_bytes_before'] / 1e6:.2f} MB -> {s['file_bytes_after'] / 1e6:.2f} MB, "
+          f"max rel. error {s['max_error']:.4f}, {s['protected']} protected -> {out}", flush=True)
 
 
 def cmd_sleep(t, a):
@@ -287,7 +321,11 @@ def cmd_loop(t, a):
     _gpu()
     train.run(t, rd, os.path.join(cache, "adapter"), mode=a.mode, think=think, epochs=a.epochs, lr=a.lr,
               seed=a.seed, weight=a.weight, rank=a.rank, soft_path=soft, batch_size=a.batch_size,
+<<<<<<< HEAD
               token_budget=a.token_budget, exclude_ids=_exclude(t, a))
+=======
+              token_budget=a.token_budget, early_stop=a.early_stop, stability_lr=a.stability_lr)
+>>>>>>> origin/feat/weightmap-suite
     import gc
     import torch
     gc.collect()
@@ -445,7 +483,33 @@ def main(argv=None):
                            p.add_argument("--unfreeze", type=int, default=0,
                                           help="gradual unfreezing: top K layers learn first, K more per stage"),
                            p.add_argument("--decision-weight", type=float, default=1.0,
-                                          help="weight of the cross entropy on the '- tool:' line"))
+                                          help="weight of the cross entropy on the '- tool:' line"),
+                           p.add_argument("--map-every", type=int, default=None,
+                                          help="write a weight map line every N steps (PANTO_MAP_EVERY), 0 = off"),
+                           p.add_argument("--map-guard", default="",
+                                          help="adapter folder whose top directions the weight map watches"),
+                           p.add_argument("--early-stop", action="store_true",
+                                          help="stop when the weight map plateaus (PANTO_EARLY_STOP=1, needs the map)"),
+                           p.add_argument("--stability-lr", action="store_true",
+                                          help="lower the LR of modules whose direction keeps turning "
+                                               "(PANTO_STABILITY_LR=1, needs the map)"),
+                           p.add_argument("--guard-project", default="",
+                                          help="adapter folder whose top output directions training must not change "
+                                               "(PANTO_GUARD_PROJECT)"),
+                           p.add_argument("--guard-k", type=int, default=None,
+                                          help="guarded directions per module (PANTO_GUARD_K, default 4)"),
+                           p.add_argument("--guard-strength", type=float, default=None,
+                                          help="1 removes the guard component fully, 0 = off (PANTO_GUARD_STRENGTH)"),
+                           p.add_argument("--guard-side", default=None, choices=["left", "right", "both"],
+                                          help="guarded subspace side: left (output), right (input), or both (PANTO_GUARD_SIDE)"),
+                           p.add_argument("--guard-act", default="",
+                                          help="activation bases .pt file from collect_activation_bases (PANTO_GUARD_ACT)"),
+                           p.add_argument("--loop-band", default="",
+                                          help="wrap decoder layers START-END in a zero-init LoopedBand, e.g. 12-15"),
+                           p.add_argument("--loop-steps", type=int, default=2,
+                                          help="number of loop passes for --loop-band (default 2)"),
+                           p.add_argument("--loop-lora-rank", type=int, default=0,
+                                          help="optional per-loop LoopLoRA rank inside --loop-band (0 = off)"))
     p = add("data")
     p.add_argument("--split", choices=["test", "train", "dev"], required=True)
     p.add_argument("--n", type=int, default=400)
@@ -560,6 +624,14 @@ def main(argv=None):
     p = add("live", run)
     p.add_argument("edit", help='one JSON line, e.g. \'{"op": "lora_scale", "factor": 0.8, "at_step": 400}\'')
     add("runs")
+    add("weightmap", run)
+    p = add("rankprune", run)
+    p.add_argument("--energy", type=float, default=0.9, help="share of sum(sv^2) each module keeps")
+    p.add_argument("--min-rank", type=int, default=1)
+    p.add_argument("--protect-energy", type=float, default=0.99,
+                   help="energy kept by weight-map hotspots and guard-overlap modules")
+    p.add_argument("--no-map", action="store_true", help="ignore weightmap_summary.json of the run")
+    p.add_argument("--out", default="", help="adapter folder, default cache/<run>-rp<energy>/adapter")
     sub.add_parser("selftest")
     a = ap.parse_args(argv)
     if a.cmd == "selftest":

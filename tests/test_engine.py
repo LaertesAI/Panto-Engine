@@ -535,5 +535,66 @@ class Goal(unittest.TestCase):
                 unseal_check(spec, "final", force=True)                                  # changed after sealing
 
 
+class TestResearchUpgrades(unittest.TestCase):
+    def test_hw_scs_beats_greedy(self):
+        from panto.swap import hw_scs_schedule, _greedy_base_schedule
+        chains = [
+            [(0, 0), (1, 0), (0, 1)],
+            [(1, 1), (0, 0), (1, 0)],
+            [(0, 1), (1, 1), (0, 0)],
+        ]
+        _, c_hw = hw_scs_schedule(chains, t_base=124.4, t_adp=5.7)
+        _, c_gr = _greedy_base_schedule(chains, t_base=124.4, t_adp=5.7)
+        self.assertLessEqual(c_hw, c_gr + 1e-9)
+
+    def test_freq_optimal_pinning(self):
+        from panto.swap import freq_optimal_pin_order
+        objs = [("big_cold", 1500, 1.0), ("adp_hot", 40, 20.0), ("kv_hot", 200, 15.0)]
+        pinned, used = freq_optimal_pin_order(objs, budget_bytes=500)
+        self.assertEqual(pinned, ["adp_hot", "kv_hot"])
+        self.assertEqual(used, 240)
+
+    def test_two_tier_and_fsm(self):
+        from panto.swap import fsm_deterministic_split, two_tier_break_even
+        self.assertAlmostEqual(two_tier_break_even(18.6, 168.0), 18.6 / 168.0)
+        det, sem = fsm_deterministic_split('<tool_call>\n{"name": "read", "arguments": {"path": "a.py"}}\n</tool_call>')
+        self.assertGreater(det, sem)
+
+    def test_sleep_compact_and_replay(self):
+        import tempfile
+        from panto.sleep import compact_bank, prune_old_bases, select_replay
+        bank = [{"id": "1", "target": "a"}, {"id": "1", "target": "b"}, {"id": "1", "target": "c"}, {"id": "2", "target": "x"}]
+        c = compact_bank(bank, max_per_id=2)
+        self.assertEqual([x["target"] for x in c if x["id"] == "1"], ["b", "c"])
+        self.assertEqual(len(c), 3)
+        rep = select_replay([{"id": "1"}, {"id": "3"}, {"id": "4"}], practice_ids={"4"}, bank=c, n=2, seed=0)
+        self.assertEqual(rep[0]["id"], "3")
+        with tempfile.TemporaryDirectory() as d:
+            for name in ("base_n1", "base_n2", "base_n3", "base_n4"):
+                os.makedirs(os.path.join(d, name))
+            removed = prune_old_bases(d, os.path.join(d, "base_n4"), keep_last=2)
+            self.assertEqual(len(removed), 1)
+            self.assertTrue(os.path.exists(os.path.join(d, "base_n4")))
+
+    def test_goal_rank_knobs(self):
+        from panto.goal import rank_knobs_by_history
+        g = {"knobs": {"--lr": ["1e-4"], "--anchor": ["0.5"]}}
+        st = {"best_config": {"--lr": "2e-4", "--anchor": "0.3"},
+              "history": [{"config": {"--lr": "2e-4", "--anchor": "0.5"}, "promote": True,
+                           "shortfall_old": 10.0, "shortfall_new": 7.0}]}
+        ranked = list(rank_knobs_by_history(st, g).keys())
+        self.assertEqual(ranked[0], "--anchor")
+
+    def test_ties_and_dare_lists(self):
+        from panto.surgery import dare_merge, ties_merge
+        d1 = [[2.0, -0.1], [0.05, -3.0]]
+        d2 = [[1.0, 0.2], [-0.05, 0.1]]
+        m = ties_merge([d1, d2], keep_frac=0.5)
+        self.assertAlmostEqual(m[0][0], 1.5)
+        self.assertAlmostEqual(m[1][1], -3.0)
+        dm = dare_merge([d1, d2], drop_p=0.5, seed=0)
+        self.assertEqual(len(dm), 2)
+
+
 if __name__ == "__main__":
     unittest.main()
