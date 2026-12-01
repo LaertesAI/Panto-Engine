@@ -285,6 +285,8 @@ class WeightMapper:
                     row["guard"] = round(float(proj.pow(2).sum()) / tot, 4) if tot > 0 else 0.0
                 rows[k] = row
                 self.gsum[k].zero_()
+        if hasattr(loss, "detach"):
+            loss = loss.detach()
         line = dict(step=int(step), loss=None if loss is None else round(float(loss), 5), modules=rows)
         with open(self.path, "a", encoding="utf-8") as f:
             f.write(json.dumps(line) + "\n")
