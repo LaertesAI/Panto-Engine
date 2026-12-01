@@ -274,5 +274,59 @@ class Sleep(unittest.TestCase):
         self.assertGreater(float(l1), float(l0))     # the dream adds the KL term
 
 
+class Layers(unittest.TestCase):
+    """--layers, --unfreeze, --decision-weight (30.11.2026)."""
+
+    def test_parse_layers(self):
+        from panto.cli import parse_layers
+        self.assertEqual(parse_layers("18-20,3"), [3, 18, 19, 20])
+        self.assertIsNone(parse_layers(""))
+
+    def test_unfreeze_stages(self):
+        from panto.train import unfreeze_stage
+        self.assertEqual(unfreeze_stage(0, 700, 28, 4), set(range(24, 28)))
+        self.assertEqual(unfreeze_stage(100, 700, 28, 4), set(range(20, 28)))
+        self.assertEqual(unfreeze_stage(699, 700, 28, 4), set(range(0, 28)))
+
+    def test_frozen_layers_get_no_gradient(self):
+        import torch
+        from peft import LoraConfig, get_peft_model
+        from transformers import Qwen2Config, Qwen2ForCausalLM
+        from panto.train import batch_loss, layer_of, set_trainable_layers
+        torch.manual_seed(0)
+        cfg = Qwen2Config(vocab_size=64, hidden_size=32, intermediate_size=64, num_hidden_layers=4, num_attention_heads=4,
+                          num_key_value_heads=2, max_position_embeddings=64)
+        pm = get_peft_model(Qwen2ForCausalLM(cfg), LoraConfig(r=4, lora_alpha=8, target_modules=["q_proj", "v_proj"]))
+        set_trainable_layers(pm, {2, 3})
+        loss, _, _ = batch_loss(pm, [{"ids": list(range(1, 11)), "p0": 5, "m": 5}], "cpu", 0.0)
+        loss.backward()
+        for n, p in pm.named_parameters():
+            if "lora_" in n:
+                self.assertEqual(p.grad is not None, layer_of(n) in {2, 3}, n)
+
+    def test_layers_to_transform(self):
+        from peft import LoraConfig, get_peft_model
+        from transformers import Qwen2Config, Qwen2ForCausalLM
+        from panto.train import layer_of
+        cfg = Qwen2Config(vocab_size=64, hidden_size=32, intermediate_size=64, num_hidden_layers=4, num_attention_heads=4,
+                          num_key_value_heads=2, max_position_embeddings=64)
+        pm = get_peft_model(Qwen2ForCausalLM(cfg), LoraConfig(r=4, lora_alpha=8, target_modules=["q_proj"],
+                                                             layers_to_transform=[2, 3], layers_pattern="layers"))
+        self.assertEqual({layer_of(n) for n, _ in pm.named_parameters() if "lora_" in n}, {2, 3})
+
+    def test_decision_weight_scales_line(self):
+        import torch
+        from transformers import Qwen2Config, Qwen2ForCausalLM
+        from panto.train import batch_loss
+        torch.manual_seed(0)
+        cfg = Qwen2Config(vocab_size=64, hidden_size=32, intermediate_size=64, num_hidden_layers=1, num_attention_heads=4,
+                          num_key_value_heads=2, max_position_embeddings=64)
+        m = Qwen2ForCausalLM(cfg)
+        b = {"ids": list(range(1, 11)), "p0": 5, "m": 5}
+        l1, _, _ = batch_loss(m, [b], "cpu", 0.0)
+        l2, _, _ = batch_loss(m, [dict(b, w=[2.0] * 5)], "cpu", 0.0)
+        self.assertAlmostEqual(float(l2), 2 * float(l1), places=4)
+
+
 if __name__ == "__main__":
     unittest.main()

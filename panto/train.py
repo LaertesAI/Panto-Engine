@@ -8,6 +8,11 @@ anchor A (any mode): + A * KL(base || student) at the target tokens, the base be
        the untrained model where the target does not force a change. r9-q3 lost 8 to 33 points against untrained
        Qwen3-0.6B on official BFCL (28.11.2026). anchor_sources limits the anchor to rows of these sources.
 targets: a jsonl of {"id", "target"} that replaces task.target for those rows (panto selfgen writes it).
+layers: LoRA only on these decoder layers (0 = bottom), the others stay frozen.
+unfreeze K: LoRA on every layer, but only the top K layers learn at first; K more layers below join after every
+       1/ceil(n_layers / K) of the steps (gradual unfreezing, Howard and Ruder 2018). A frozen LoRA B stays at zero,
+       so a frozen layer equals the base.
+decision_weight W: cross entropy of the tokens on the "- tool:" line counts W times (the call or none decision).
 rows: a list of rows in place of a data file (panto sleep). A row may carry "_target" (its own target text), "_ce"
        (false: no cross entropy, the row trains through the anchor alone, a dream) and "_anchor" (true or false).
 The output layer runs in chunks of 192 positions, so the memory stays bounded on a 6 GB card.
@@ -29,8 +34,51 @@ ANCHOR_CHUNK = 48       # the anchor holds two full-vocabulary log softmax tenso
 LORA_TARGETS = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
 
 
-def _ce_chunk(head, h, t):
-    return torch.nn.functional.cross_entropy(head(h).float(), t, reduction="sum")
+def _ce_chunk(head, h, t, w=None):
+    if w is None:
+        return torch.nn.functional.cross_entropy(head(h).float(), t, reduction="sum")
+    return (torch.nn.functional.cross_entropy(head(h).float(), t, reduction="none") * w).sum()
+
+
+def decision_weights(tok, target, n, weight):
+    """Per target token weights: weight on tokens that overlap the "- tool:" line, 1 elsewhere. n = token count."""
+    w = [1.0] * n
+    i = target.find("- tool:")
+    if weight == 1.0 or i < 0:
+        return w
+    j = target.find("\n", i)
+    j = len(target) if j < 0 else j
+    offs = tok(target, add_special_tokens=False, return_offsets_mapping=True)["offset_mapping"]
+    for k, (a, b) in enumerate(offs[:n]):
+        if b > i and a < j:
+            w[k] = weight
+    return w
+
+
+def layer_of(name):
+    """Decoder layer index of a parameter name such as ...layers.17.self_attn..., None outside the layers."""
+    parts = name.split(".")
+    for a, b in zip(parts, parts[1:]):
+        if a == "layers" and b.isdigit():
+            return int(b)
+    return None
+
+
+def set_trainable_layers(pm, active):
+    """LoRA parameters learn only in the layers of active; returns the count of trainable LoRA tensors."""
+    n = 0
+    for name, p in pm.named_parameters():
+        if "lora_" in name:
+            p.requires_grad = layer_of(name) in active
+            n += p.requires_grad
+    return n
+
+
+def unfreeze_stage(step, total, n_layers, k):
+    """Active layers at a step: the top k at first, k more after every 1/stages of the steps."""
+    stages = -(-n_layers // k)
+    s = min(stages - 1, step * stages // max(1, total))
+    return set(range(max(0, n_layers - k * (s + 1)), n_layers))
 
 
 def _kl_chunk(head, h, tix, tlp):
@@ -56,16 +104,21 @@ def batch_loss(model, batch, dev, weight, anchor=0.0):
         att[i, :len(b["ids"])] = 1
     h = inner(input_ids=ids.to(dev), attention_mask=att.to(dev)).last_hidden_state
     ce, kl, n_ce, n_kl = 0.0, 0.0, 0, 0
-    hs, ts = [], []
+    hs, ts, ws = [], [], []
+    weighted = any("w" in b for b in batch if b.get("ce", True))
     for i, b in enumerate(batch):
         if b.get("ce", True):
             p0, m = b["p0"], b["m"]
             hs.append(h[i, p0 - 1:p0 - 1 + m])
             ts.append(torch.tensor(b["ids"][p0:p0 + m], device=dev))
+            if weighted:
+                ws.append(torch.tensor(b.get("w", [1.0] * m), device=dev))
     if hs:
         hs, ts = torch.cat(hs), torch.cat(ts)
+        ws = torch.cat(ws) if weighted else None
         for c in range(0, hs.shape[0], CHUNK):
-            ce = ce + checkpoint(_ce_chunk, head, hs[c:c + CHUNK], ts[c:c + CHUNK], use_reentrant=False)
+            wc = ws[c:c + CHUNK] if weighted else None
+            ce = ce + checkpoint(_ce_chunk, head, hs[c:c + CHUNK], ts[c:c + CHUNK], wc, use_reentrant=False)
         n_ce = hs.shape[0]
     soft = [(i, b) for i, b in enumerate(batch) if b.get("soft") is not None]
     if soft and weight > 0:
@@ -91,7 +144,7 @@ def batch_loss(model, batch, dev, weight, anchor=0.0):
 
 def run(task, run_dir, out_dir, mode="mix", think=True, epochs=1, lr=3e-4, seed=0, weight=0.5, rank=16,
         batch_size=12, token_budget=7000, soft_path=None, data_file=None, probe=0, limit=0, anchor=0.0,
-        anchor_sources=None, targets_file=None, rows=None):
+        anchor_sources=None, targets_file=None, rows=None, layers=None, unfreeze=0, decision_weight=1.0):
     from peft import LoraConfig, get_peft_model
     spec = task.spec
     t0 = time.time()
@@ -116,6 +169,8 @@ def run(task, run_dir, out_dir, mode="mix", think=True, epochs=1, lr=3e-4, seed=
              "anchor": anchor > 0 and bool(anc)}
         if not e["ce"] and not e["anchor"]:
             continue                                      # a dream without anchor carries no loss
+        if decision_weight != 1.0 and e["ce"]:
+            e["w"] = decision_weights(tok, (tgt or task.target(r, think)) + eot, len(a), decision_weight)
         s = soft.get(r["id"])
         if s is not None and s["ids"] == a:
             e["soft"] = (s["topk_idx"], s["topk_logp"])
@@ -138,13 +193,19 @@ def run(task, run_dir, out_dir, mode="mix", think=True, epochs=1, lr=3e-4, seed=
     model.enable_input_require_grads()
     random.seed(seed)
     torch.manual_seed(seed)
+    n_layers = model.config.num_hidden_layers
     cfg = LoraConfig(r=rank, lora_alpha=2 * rank, lora_dropout=0.05, target_modules=LORA_TARGETS, bias="none",
-                     task_type="CAUSAL_LM")
+                     task_type="CAUSAL_LM", layers_to_transform=sorted(layers) if layers else None,
+                     layers_pattern="layers" if layers else None)
     pm = get_peft_model(model, cfg)
     pm.train()
-    params = [p for p in pm.parameters() if p.requires_grad]
+    params = [p for p in pm.parameters() if p.requires_grad]   # every LoRA tensor; frozen ones get no gradient
     opt = torch.optim.AdamW(params, lr=lr, weight_decay=0.0)
     total = len(batches) * epochs
+    stage = None
+    if unfreeze:
+        stage = unfreeze_stage(0, total, n_layers, unfreeze)
+        set_trainable_layers(pm, stage)
     warm = max(1, int(0.05 * total))
     sched = torch.optim.lr_scheduler.LambdaLR(
         opt, lambda s: min(1.0, (s + 1) / warm) * (0.1 + 0.9 * 0.5 * (1 + math.cos(math.pi * min(1.0, s / total)))))
@@ -159,11 +220,17 @@ def run(task, run_dir, out_dir, mode="mix", think=True, epochs=1, lr=3e-4, seed=
             bo = list(range(len(batches)))
             rng.shuffle(bo)
             for b in bo:
+                if unfreeze:
+                    st = unfreeze_stage(step, total, n_layers, unfreeze)
+                    if st != stage:
+                        stage = st
+                        print(f"step {step}: LoRA learns in layers {min(st)} to {max(st)}", flush=True)
+                        set_trainable_layers(pm, st)
                 batch = [ex[i] for i in batches[b]]
                 with torch.autocast("cuda", dtype=torch.bfloat16):
                     loss, n_ce, n_kl = batch_loss(pm, batch, dev, weight if mode != "gold" else 0.0, anchor)
                 loss.backward()
-                torch.nn.utils.clip_grad_norm_(params, 1.0)
+                torch.nn.utils.clip_grad_norm_([p for p in params if p.grad is not None], 1.0)
                 opt.step()
                 sched.step()
                 opt.zero_grad(set_to_none=True)
@@ -186,7 +253,8 @@ def run(task, run_dir, out_dir, mode="mix", think=True, epochs=1, lr=3e-4, seed=
                 trainable_params=sum(p.numel() for p in params), first_loss=log[0][1] if log else None,
                 final_loss=log[-1][1] if log else None, loss_log=log, peak_mib=peak_mib(), anchor=anchor,
                 anchor_sources=sorted(srcs), anchored=sum(e["anchor"] for e in ex),
-                targets_file=os.path.basename(targets_file) if targets_file else None, replaced_targets=replaced)
+                targets_file=os.path.basename(targets_file) if targets_file else None, replaced_targets=replaced,
+                layers=sorted(layers) if layers else None, unfreeze=unfreeze, decision_weight=decision_weight)
     if probe:
         meta["probe"] = True
         meta["est_epoch_s"] = round(sum(len(e["ids"]) for e in ex) / max(1, meta["tokens_per_s"]))
