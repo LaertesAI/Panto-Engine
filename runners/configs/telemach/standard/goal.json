@@ -11,7 +11,7 @@
   "base_config": {
     "--lr": "1e-4",
     "--anchor": "0.3",
-    "--batch-size": "8",
-    "--token-budget": "12000"
+    "--batch-size": "12",
+    "--token-budget": "16000"
   }
 }

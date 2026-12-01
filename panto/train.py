@@ -41,8 +41,13 @@ def _ce_chunk(head, h, t):
     return torch.nn.functional.cross_entropy(head(h).float(), t, reduction="sum")
 
 
-def _kl_chunk(head, h, tix, tlp):
-    lps = torch.log_softmax(head(h).float(), -1)
+def _kl_chunk(head, h, tix, tlp, temp=1.0):
+    logits = head(h).float()
+    if temp != 1.0:
+        lps = torch.log_softmax(logits / temp, -1)
+        pt = torch.softmax(tlp / temp, -1)
+        return (temp * temp) * (pt * (torch.log(pt + 1e-12) - lps.gather(-1, tix))).sum()
+    lps = torch.log_softmax(logits, -1)
     pt = torch.softmax(tlp, -1)                          # teacher top k, scaled to sum 1
     return (pt * (torch.log(pt + 1e-12) - lps.gather(-1, tix))).sum()
 
@@ -54,7 +59,7 @@ def _anchor_chunk(head, h, h0):
     return torch.nn.functional.kl_div(lps, lp0, reduction="sum", log_target=True)
 
 
-def batch_loss(model, batch, dev, weight, anchor=0.0):
+def batch_loss(model, batch, dev, weight, anchor=0.0, distill_temp=1.0):
     inner, head = inner_and_head(model)
     L = max(len(b["ids"]) for b in batch)
     ids = torch.full((len(batch), L), 0, dtype=torch.long)
@@ -82,7 +87,7 @@ def batch_loss(model, batch, dev, weight, anchor=0.0):
         tix = torch.cat([b["soft"][0] for _, b in soft]).to(dev).long()
         tlp = torch.cat([b["soft"][1] for _, b in soft]).to(dev).float()
         for c in range(0, hs.shape[0], chunk_sz):
-            kl = kl + checkpoint(_kl_chunk, head, hs[c:c + chunk_sz], tix[c:c + chunk_sz], tlp[c:c + chunk_sz], use_reentrant=False)
+            kl = kl + checkpoint(_kl_chunk, head, hs[c:c + chunk_sz], tix[c:c + chunk_sz], tlp[c:c + chunk_sz], distill_temp, use_reentrant=False)
         n_kl = hs.shape[0]
     loss = (ce / max(1, n_ce) if n_ce else 0.0) + (weight * kl / max(1, n_kl) if n_kl else 0.0)
     anc = [(i, b) for i, b in enumerate(batch) if b.get("anchor")]
@@ -100,15 +105,27 @@ def batch_loss(model, batch, dev, weight, anchor=0.0):
 
 def run(task, run_dir, out_dir, mode="mix", think=True, epochs=1, lr=3e-4, seed=0, weight=0.5, rank=16,
         batch_size=12, token_budget=7000, soft_path=None, data_file=None, probe=0, limit=0, anchor=0.0,
-        anchor_sources=None, targets_file=None, checkpoint_every=0, resume=False):
+        anchor_sources=None, targets_file=None, checkpoint_every=0, resume=False,
+        vocab_prune=0, unfreeze_embeddings=False, distill_temp=1.0):
     from peft import LoraConfig, get_peft_model
     spec = task.spec
     t0 = time.time()
     data_file = data_file or os.path.join(spec.path("data"), spec["train_file"])
+    student_id = spec["student"]
+    if vocab_prune and vocab_prune > 0:
+        from .distill import prune_vocab
+        pruned_dir = os.path.join(spec.path("cache"), f"pruned_v{vocab_prune}")
+        pruned_soft = os.path.join(pruned_dir, "teacher_soft_pruned.pt") if (soft_path and os.path.exists(soft_path)) else None
+        if not os.path.isfile(os.path.join(pruned_dir, "vocab_map.json")):
+            prune_vocab(student_id, [data_file], pruned_dir, target_vocab=vocab_prune, soft_in=soft_path, soft_out=pruned_soft)
+        student_id = pruned_dir
+        if pruned_soft and os.path.isfile(pruned_soft):
+            soft_path = pruned_soft
+        unfreeze_embeddings = True
     rows = read_jsonl(data_file)
     if limit:
         rows = rows[:limit]
-    tok = load_tok(spec["student"])
+    tok = load_tok(student_id)
     eot = end_text(tok)
     soft = torch.load(soft_path) if (soft_path and mode != "gold") else {}
     over = {t["id"]: t["target"] for t in read_jsonl(targets_file)} if targets_file else {}
@@ -137,7 +154,7 @@ def run(task, run_dir, out_dir, mode="mix", think=True, epochs=1, lr=3e-4, seed=
         batches.append(order[i:i + bs])
         i += bs
     dev = "cuda"
-    model = load_student(spec["student"])
+    model = load_student(student_id)
     model.config.use_cache = False
     # Disable gradient checkpointing automatically on >=14 GB GPUs (L4/T4/A100) for ~30-40% faster steps unless forced.
     use_gc = os.environ.get("PANTO_GRAD_CKPT", "auto").lower()
@@ -147,7 +164,7 @@ def run(task, run_dir, out_dir, mode="mix", think=True, epochs=1, lr=3e-4, seed=
     random.seed(seed)
     torch.manual_seed(seed)
     cfg = LoraConfig(r=rank, lora_alpha=2 * rank, lora_dropout=0.05, target_modules=LORA_TARGETS, bias="none",
-                     task_type="CAUSAL_LM")
+                     task_type="CAUSAL_LM", modules_to_save=(["embed_tokens", "lm_head"] if unfreeze_embeddings else None))
     pm = get_peft_model(model, cfg)
     pm.train()
     params = [p for p in pm.parameters() if p.requires_grad]
@@ -190,7 +207,7 @@ def run(task, run_dir, out_dir, mode="mix", think=True, epochs=1, lr=3e-4, seed=
                     continue
                 batch = [ex[i] for i in batches[b]]
                 with torch.autocast("cuda", dtype=amp_dtype):
-                    loss, n_ce, n_kl = batch_loss(pm, batch, dev, weight if mode != "gold" else 0.0, anchor)
+                    loss, n_ce, n_kl = batch_loss(pm, batch, dev, weight if mode != "gold" else 0.0, anchor, distill_temp=distill_temp)
                 scaler.scale(loss).backward()
                 scaler.unscale_(opt)
                 torch.nn.utils.clip_grad_norm_(params, 1.0)

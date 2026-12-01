@@ -1,10 +1,10 @@
 {
   "name": "telemach-pro",
-  "role": "Coding & Agentic Patching",
+  "role": "Coding & Agentic Patching (Distilled + Vocab-Pruned)",
   "module": "telemach_task.py",
   "class": "TelemachTask",
-  "student": "mistralai/Devstral-Small-2505",
-  "teacher": "Qwen/Qwen3-Coder-Next",
+  "student": "Qwen/Qwen3-Coder-30B-A3B-Instruct",
+  "teacher": "Qwen/Qwen3-Coder-30B-A3B-Instruct",
   "teacher_4bit": true,
   "data": "data",
   "runs": "runs",

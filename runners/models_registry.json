@@ -12,14 +12,14 @@
       }
     },
     "telemach": {
-      "role": "Coding & Agentic Patching",
+      "role": "Coding & Agentic Patching (Distilled + Vocab-Pruned)",
       "module": "telemach_task.py",
       "class": "TelemachTask",
       "datasets": ["bigcode/commitpackft", "SWE-bench/SWE-smith-trajectories", "m-a-p/CodeFeedback-Filtered-Instruction"],
       "tiers": {
-        "mini": {"student": "Qwen/Qwen2.5-Coder-1.5B-Instruct", "teacher": "Qwen/Qwen2.5-Coder-7B-Instruct", "batch_size": 16, "token_budget": 16000, "lr": "2e-4", "vram_gb": 16},
-        "standard": {"student": "Qwen/Qwen2.5-Coder-7B-Instruct", "teacher": "Qwen/Qwen2.5-Coder-14B-Instruct", "batch_size": 8, "token_budget": 12000, "lr": "1e-4", "vram_gb": 24},
-        "pro": {"student": "mistralai/Devstral-Small-2505", "teacher": "Qwen/Qwen3-Coder-Next", "batch_size": 4, "token_budget": 8000, "lr": "5e-5", "vram_gb": 48}
+        "mini": {"student": "Qwen/Qwen2.5-Coder-1.5B-Instruct", "teacher": "Qwen/Qwen3-Coder-30B-A3B-Instruct", "batch_size": 16, "token_budget": 16000, "lr": "2e-4", "vram_gb": 16, "vocab_prune": 32768},
+        "standard": {"student": "Qwen/Qwen2.5-Coder-7B-Instruct", "teacher": "Qwen/Qwen3-Coder-30B-A3B-Instruct", "batch_size": 12, "token_budget": 16000, "lr": "1e-4", "vram_gb": 24, "vocab_prune": 49152},
+        "pro": {"student": "Qwen/Qwen3-Coder-30B-A3B-Instruct", "teacher": "Qwen/Qwen3-Coder-30B-A3B-Instruct", "batch_size": 4, "token_budget": 8000, "lr": "5e-5", "vram_gb": 48, "vocab_prune": 49152}
       }
     },
     "utis": {

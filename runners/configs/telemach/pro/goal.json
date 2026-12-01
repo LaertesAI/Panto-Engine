@@ -5,7 +5,7 @@
     "main": 90.0
   },
   "beat": {
-    "model": "mistralai/Devstral-Small-2505",
+    "model": "Qwen/Qwen3-Coder-30B-A3B-Instruct",
     "margin": 15.0
   },
   "base_config": {
