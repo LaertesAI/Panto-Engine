@@ -35,6 +35,33 @@ from .models import end_text, inner_and_head, load_student, load_tok
 CHUNK = 192
 ANCHOR_CHUNK = 48       # the anchor holds two full-vocabulary log softmax tensors per chunk: 48 x 151936 x 4 B = 29 MB each
 LORA_TARGETS = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
+_SUB = {"q_proj": "self_attn", "k_proj": "self_attn", "v_proj": "self_attn", "o_proj": "self_attn",
+        "gate_proj": "mlp", "up_proj": "mlp", "down_proj": "mlp"}
+
+
+def lora_targets(layers=None):
+    """The module names LoRA attaches to. layers=None: the seven module types in every layer (the default).
+    layers={index: [module names]}: only those modules in those layers, as full names, so peft matches exactly them."""
+    if layers is None:
+        return list(LORA_TARGETS)
+    out = []
+    for i in sorted(layers, key=int):
+        for m in layers[i]:
+            if m not in _SUB:
+                raise ValueError(f"unknown module {m}")
+            out.append(f"model.layers.{int(i)}.{_SUB[m]}.{m}")
+    if not out:
+        raise ValueError("layers selects no module")
+    return out
+
+
+def layers_from_names(names):
+    """['model.layers.3.mlp.down_proj', ...] -> {3: ['down_proj'], ...}"""
+    out = {}
+    for n in names:
+        parts = n.split(".")
+        out.setdefault(int(parts[parts.index("layers") + 1]), []).append(parts[-1])
+    return out
 
 
 def _ce_chunk(head, h, t, w=None):
@@ -156,13 +183,23 @@ def _save_ckpt(path, pm, opt, sched, step, tokens, log, seconds, sig):
 
 def run(task, run_dir, out_dir, mode="mix", think=True, epochs=1, lr=3e-4, seed=0, weight=0.5, rank=16,
         batch_size=12, token_budget=7000, soft_path=None, data_file=None, probe=0, limit=0, anchor=0.0,
-        anchor_sources=None, targets_file=None, rows=None, layers=None, unfreeze=0, decision_weight=1.0, ckpt_dir=None, ckpt_every_s=900):
+        anchor_sources=None, targets_file=None, rows=None, layers=None, unfreeze=0, decision_weight=1.0,
+        ckpt_dir=None, ckpt_every_s=900, modules=None, exclude_ids=None, auto=None):
+    """layers: decoder layer indices that get LoRA (all if None). modules: {layer: [module names]} for LoRA on
+    exactly those modules (edit plans laser and spectrum); layers and modules exclude each other."""
+    if layers and modules:
+        raise ValueError("pass layers or modules, not both")
     from peft import LoraConfig, get_peft_model
     spec = task.spec
     t0 = time.time()
     data_file = data_file or os.path.join(spec.path("data"), spec["train_file"])
     rows_given = None if rows is None else f"{len(rows)} rows passed in"
     rows = read_jsonl(data_file) if rows is None else rows
+    n_excluded = 0
+    if exclude_ids:
+        n0 = len(rows)
+        rows = [r for r in rows if r["id"] not in exclude_ids]
+        n_excluded = n0 - len(rows)
     if limit:
         rows = rows[:limit]
     tok = load_tok(spec["student"])
@@ -206,9 +243,13 @@ def run(task, run_dir, out_dir, mode="mix", think=True, epochs=1, lr=3e-4, seed=
     random.seed(seed)
     torch.manual_seed(seed)
     n_layers = model.config.num_hidden_layers
-    cfg = LoraConfig(r=rank, lora_alpha=2 * rank, lora_dropout=0.05, target_modules=LORA_TARGETS, bias="none",
-                     task_type="CAUSAL_LM", layers_to_transform=sorted(layers) if layers else None,
-                     layers_pattern="layers" if layers else None)
+    if modules:
+        cfg = LoraConfig(r=rank, lora_alpha=2 * rank, lora_dropout=0.05, target_modules=lora_targets(modules),
+                         bias="none", task_type="CAUSAL_LM")
+    else:
+        cfg = LoraConfig(r=rank, lora_alpha=2 * rank, lora_dropout=0.05, target_modules=LORA_TARGETS, bias="none",
+                         task_type="CAUSAL_LM", layers_to_transform=sorted(layers) if layers else None,
+                         layers_pattern="layers" if layers else None)
     pm = get_peft_model(model, cfg)
     pm.train()
     params = [p for p in pm.parameters() if p.requires_grad]   # every LoRA tensor; frozen ones get no gradient
@@ -240,6 +281,10 @@ def run(task, run_dir, out_dir, mode="mix", think=True, epochs=1, lr=3e-4, seed=
         print(f"resumed at step {step}/{total} from {ck}", flush=True)
     done, k, last_save = step, 0, time.time()
     seg_start = last_save
+    from .liveedit import LiveEdits
+    live = LiveEdits(run_dir, pm)                         # weight edits from runs/RUN/live_edits.jsonl between steps
+    from .autoedit import AutoEdit
+    auto = AutoEdit(task, tok, rows, think, live, **auto) if auto else None    # --auto-edit N: closed loop
     torch.cuda.reset_peak_memory_stats()
     print(f"{len(ex)} examples ({aligned} with teacher labels, {replaced} with replaced targets, "
           f"{sum(e['anchor'] for e in ex)} anchored at {anchor}), {len(batches)} batches, {total} steps, mode {mode}, "
@@ -267,6 +312,8 @@ def run(task, run_dir, out_dir, mode="mix", think=True, epochs=1, lr=3e-4, seed=
                 opt.step()
                 sched.step()
                 opt.zero_grad(set_to_none=True)
+                live.poll(step)
+                auto and auto.maybe(step)
                 tokens += sum(len(e["ids"]) for e in batch)
                 if step % 20 == 0 or step == total - 1:
                     log.append((step, round(float(loss), 4)))
@@ -286,6 +333,8 @@ def run(task, run_dir, out_dir, mode="mix", think=True, epochs=1, lr=3e-4, seed=
                 data_hash=file_hash(data_file) if rows_given is None else None, examples=len(ex),
                 dreams=sum(1 for e in ex if not e["ce"]),
                 with_teacher_labels=aligned, batches=len(batches), steps=step, epochs=epochs, lr=lr, seed=seed,
+                excluded_ids=n_excluded, exclude_dev=bool(exclude_ids),
+                lora_modules=len(lora_targets(modules)) if modules else None,
                 kl_weight=weight if mode != "gold" else 0.0, rank=rank, alpha=2 * rank, train_seconds=round(prior_s + t.s, 1),
                 tokens=tokens, tokens_per_s=round(tokens / max(prior_s + t.s, 1e-9)),
                 trainable_params=sum(p.numel() for p in params), first_loss=log[0][1] if log else None,
@@ -293,12 +342,15 @@ def run(task, run_dir, out_dir, mode="mix", think=True, epochs=1, lr=3e-4, seed=
                 anchor_sources=sorted(srcs), anchored=sum(e["anchor"] for e in ex),
                 targets_file=os.path.basename(targets_file) if targets_file else None, replaced_targets=replaced,
                 layers=sorted(layers) if layers else None, unfreeze=unfreeze, decision_weight=decision_weight)
+    meta["live_edits"] = live.summary()
+    meta["auto_edits"] = auto.summary() if auto else None
     if probe:
         meta["probe"] = True
         meta["est_epoch_s"] = round(sum(len(e["ids"]) for e in ex) / max(1, meta["tokens_per_s"]))
         print({k: v for k, v in meta.items() if k != "loss_log"})
         return meta
     pm.save_pretrained(out_dir)
+    live.save(out_dir)
     write_json(os.path.join(run_dir, "train.json"), meta)
     if ck and os.path.exists(ck):
         os.remove(ck)

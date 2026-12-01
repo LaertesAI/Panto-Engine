@@ -1,6 +1,7 @@
 """panto: the command line of the engine. Every GPU command first waits until no other python process holds the card.
 
   panto data TASK --split test|train      write the frozen test sets once, or the training candidates
+  panto data TASK --split dev [--n 400]   300 to 500 dev rows from the training file, fixed seed, for scan and edit
   panto filter TASK                       drop duplicates and test overlap, write the training file and a check
   panto teach TASK --run ID               soft labels of the teacher on the training file
   panto train TASK --run ID --mode mix    LoRA on the student (modes gold, soft, mix)
@@ -14,6 +15,11 @@
   panto goal TASK [--step S]              day rounds toward goal.json: status, pending, next (one step), or a step
   panto probe TASK --run ID "request"     one request with its timing
   panto export TASK --run ID --out DIR    the student with merged adapter as a plain model folder
+  panto scan TASK --run ID [--samples 100]  SNR, effective rank, gradients, super weights (reads, changes nothing)
+  panto edit TASK --run ID --scan ID2 --plan laser|spectrum   new run from a scan: truncated SVD or LoRA on top-SNR modules
+  panto edit TASK --run ID --plan rome|memit|steer|arith        direct weight edits at "- tool:", gated on dev
+  panto attribute TASK --run ID [--samples 2000]  neurons and layers behind the wrong "none" at "- tool:" (reads only)
+  panto live TASK --run ID '{"op": ...}'  append a weight edit that the running training applies between two steps
   panto runs TASK                         table of all runs
   panto selftest                          the unit tests of the engine
 The run id "base" means the student without adapter.
@@ -47,12 +53,14 @@ def _cache(t, rid):
 
 
 def _adapter(t, rid):
+    """The adapter folder of a run, or the merged model folder that panto edit writes (plan laser)."""
     if rid == "base":
         return None
-    p = os.path.join(t.spec.path("cache"), rid, "adapter")
-    if not os.path.isdir(p):
-        sys.exit(f"no adapter for run {rid} at {p}")
-    return p
+    for sub in ("adapter", "model"):
+        p = os.path.join(t.spec.path("cache"), rid, sub)
+        if os.path.isdir(p):
+            return p
+    sys.exit(f"no adapter for run {rid} at {os.path.join(t.spec.path('cache'), rid, 'adapter')}")
 
 
 def _gpu():
@@ -65,7 +73,8 @@ def _gpu():
 def _think(t, rid, a):
     if a.think is not None:
         return a.think
-    tr = read_json(os.path.join(t.spec.path("runs"), rid, "train.json"), {})
+    d = os.path.join(t.spec.path("runs"), rid)
+    tr = read_json(os.path.join(d, "train.json")) or read_json(os.path.join(d, "edit.json"), {})
     return tr.get("think", True) if rid != "base" else True
 
 
@@ -93,6 +102,13 @@ def cmd_data(t, a):
             frozen[name] = file_hash(path)
             print(f"{name}: {len(rows)} rows -> {fname}, hash {frozen[name]}")
         write_json(frozen_path, frozen)
+    elif a.split == "dev":
+        from .dev import write_dev
+        if not 300 <= a.n <= 500:
+            sys.exit("the dev split has 300 to 500 rows")
+        path, rows = write_dev(t, a.n, a.seed, a.force)
+        print(f"{os.path.basename(path)} exists, the dev split is written once" if rows is None
+              else f"dev: {len(rows)} rows (seed {a.seed}) -> {os.path.basename(path)}; train with --exclude-dev")
     else:
         rows = t.build("train", seed=a.seed)
         path = os.path.join(spec.path("data"), spec.get("candidates_file", "candidates.jsonl"))
@@ -111,6 +127,16 @@ def cmd_filter(t, a):
     check["dropped"] = drop
     write_json(os.path.join(spec.path("data"), "filter_check.json"), check)
     print(json.dumps({"kept": len(kept), "dropped": drop}, ensure_ascii=False))
+
+
+def _exclude(t, a):
+    if not a.exclude_dev:
+        return None
+    from .dev import dev_ids
+    ids = dev_ids(t.spec)
+    if not ids:
+        sys.exit("--exclude-dev needs the dev split: panto data TASK --split dev")
+    return ids
 
 
 def cmd_selfgen(t, a):
@@ -150,6 +176,9 @@ def cmd_train(t, a):
               anchor_sources=[x for x in a.anchor_sources.split(",") if x],
               targets_file=os.path.join(t.spec.path("data"), a.targets) if a.targets else None,
               data_file=os.path.join(t.spec.path("data"), a.data) if a.data else None,
+              exclude_ids=_exclude(t, a),
+              auto=dict(every=a.auto_edit, plan=a.auto_plan, k=a.auto_k, n_rows=a.auto_rows, seed=a.seed)
+              if a.auto_edit else None,
               layers=parse_layers(a.layers), unfreeze=a.unfreeze, decision_weight=a.decision_weight)
 
 
@@ -258,7 +287,7 @@ def cmd_loop(t, a):
     _gpu()
     train.run(t, rd, os.path.join(cache, "adapter"), mode=a.mode, think=think, epochs=a.epochs, lr=a.lr,
               seed=a.seed, weight=a.weight, rank=a.rank, soft_path=soft, batch_size=a.batch_size,
-              token_budget=a.token_budget)
+              token_budget=a.token_budget, exclude_ids=_exclude(t, a))
     import gc
     import torch
     gc.collect()
@@ -293,6 +322,72 @@ def cmd_export(t, a):
     write_json(os.path.join(out, "nostos_meta.json"), {"task": t.spec["name"], "run": a.run, "think": tr.get("think", True),
                                                       "exported": now(), "base": t.spec["student"]})
     print("exported to", out)
+
+
+def cmd_scan(t, a):
+    from . import scan
+    rd = _run_dir(t, a.run)
+    if a.device != "cpu":
+        _gpu()
+    scan.run(t, rd, _adapter(t, a.run), samples=a.samples, think=_think(t, a.run, a), batch_size=a.batch_size,
+             dev=a.device)
+
+
+def cmd_edit(t, a):
+    from . import edit
+    root = t.spec.path("runs")
+    scan_id = a.scan or a.run
+    scan_dir = os.path.join(root, scan_id)
+    if a.plan in ("laser", "spectrum") and not os.path.exists(os.path.join(scan_dir, "scan.json")):
+        sys.exit(f"no scan.json for run {scan_id}: panto scan {a.task} --run {scan_id}")
+    new = a.new or f"{a.run}-{a.plan}"
+    if new == a.run:
+        sys.exit("--new must differ from --run")
+    parent_dir = os.path.join(root, a.run)
+    new_dir = _run_dir(t, new)
+    _gpu()
+    nums = lambda x, f: [f(v) for v in x.split(",") if v.strip()] or None
+    info = edit.run(t, a.task, parent_dir, a.run, scan_dir if a.plan in ("laser", "spectrum") else None, a.plan,
+                    new_dir, new, _adapter(t, a.run), _cache(t, new), think=_think(t, a.run, a), guard=not a.no_guard,
+                    top=a.top, rounds=a.rounds, batch_size=a.batch_size, token_budget=a.token_budget,
+                    layers=nums(a.layers, int), scales=nums(a.scales, float), fit_file=a.fit_file or None,
+                    fit_samples=a.fit_samples, max_rows=a.max_rows, lam=a.lam, mix=a.mix,
+                    resolve=lambda rid: _adapter(t, rid), train_batch_size=a.train_batch_size,
+                    train_token_budget=a.train_token_budget, fit_batch=a.fit_batch, fit_token_budget=a.fit_token_budget)
+    if info.get("parent_dev") is None:
+        print(f"{a.plan}: {info.get('result', 'no result')}")
+        return
+    print(f"{a.plan}: dev call_ok {info['parent_dev']:.2f} -> {info['final_dev']:.2f} points, run {new}"
+          + ("" if info["model_written"] else " (nothing applied, no model written)"))
+    for c in info.get("checks", []):
+        print(f"  check {c['status']}: {c['rule']}")
+    if info["commands"]:
+        print("next:")
+    for c in info["commands"]:
+        print("  " + c)
+
+
+def cmd_attribute(t, a):
+    from . import attribute
+    rd = _run_dir(t, a.run)
+    if a.device != "cpu":
+        _gpu()
+    think = _think(t, a.run, a)
+    attribute.run(t, rd, _adapter(t, a.run), think=think, samples=a.samples, file=a.file or None,
+                  set_name=a.set or None, batch_size=a.batch_size, token_budget=a.token_budget, grad_batch=a.grad_batch,
+                  top=a.top, patch_rows=a.patch_rows, steer=not a.no_steer, dev=a.device)
+
+
+def cmd_live(t, a):
+    from .liveedit import append
+    rd = os.path.join(t.spec.path("runs"), a.run)
+    if not os.path.isdir(rd):
+        sys.exit(f"no run folder {rd}")
+    try:
+        e = append(rd, json.loads(a.edit))
+    except (ValueError, json.JSONDecodeError) as ex:
+        sys.exit(f"edit refused: {ex}")
+    print(f"appended to {os.path.join(rd, 'live_edits.jsonl')}: {json.dumps(e)}")
 
 
 def cmd_runs(t, a):
@@ -340,13 +435,20 @@ def main(argv=None):
                            p.add_argument("--anchor-sources", default="", help="sources that get the anchor, all if empty"),
                            p.add_argument("--targets", default="", help="jsonl in data/ that replaces targets (selfgen)"),
                            p.add_argument("--data", default="", help="training jsonl in data/ in place of train_file (arms)"),
+                           p.add_argument("--exclude-dev", action="store_true"),
+                           p.add_argument("--auto-edit", type=int, default=0,
+                                          help="every N steps: find the weights behind wrong decisions and edit them"),
+                           p.add_argument("--auto-plan", default="rows", choices=["rows", "rome", "steer"]),
+                           p.add_argument("--auto-k", type=int, default=32, help="neurons per auto edit"),
+                           p.add_argument("--auto-rows", type=int, default=64, help="check rows and control rows"),
                            p.add_argument("--layers", default="", help="LoRA only on these layers, e.g. 18-27 or 3,5,9"),
                            p.add_argument("--unfreeze", type=int, default=0,
                                           help="gradual unfreezing: top K layers learn first, K more per stage"),
                            p.add_argument("--decision-weight", type=float, default=1.0,
                                           help="weight of the cross entropy on the '- tool:' line"))
     p = add("data")
-    p.add_argument("--split", choices=["test", "train"], required=True)
+    p.add_argument("--split", choices=["test", "train", "dev"], required=True)
+    p.add_argument("--n", type=int, default=400)
     p.add_argument("--seed", type=int, default=1)
     p.add_argument("--force", action="store_true")
     p.add_argument("--only", default="", help="names of test sets, comma separated")
@@ -419,6 +521,44 @@ def main(argv=None):
     p.add_argument("--device", default=None)
     p = add("export", run)
     p.add_argument("--out", required=True)
+    p = add("scan", run, think)
+    p.add_argument("--samples", type=int, default=100)
+    p.add_argument("--batch-size", type=int, default=4)
+    p.add_argument("--device", default="cuda", choices=["cuda", "cpu"],
+                   help="cpu when weights and gradients do not fit next to the desktop (Qwen3-0.6B on 6 GB)")
+    p = add("edit", run, think)
+    p.add_argument("--scan", default="", help="run id whose scan to use (default: --run)")
+    p.add_argument("--plan", choices=["laser", "spectrum", "rome", "memit", "steer", "arith"], required=True)
+    p.add_argument("--new", default="", help="id of the new run (default: RUN-PLAN)")
+    p.add_argument("--top", type=int, default=12)
+    p.add_argument("--rounds", type=int, default=3)
+    p.add_argument("--batch-size", type=int, default=16, help="dev decoding batch")
+    p.add_argument("--token-budget", type=int, default=16000, help="Qwen3-0.6B needs about 4000 on 2.4 GB free")
+    p.add_argument("--no-guard", action="store_true")
+    p.add_argument("--layers", default="", help="rome, memit, steer: layer indices (default: attribution.json)")
+    p.add_argument("--scales", default="", help="rome, memit, steer: scales gated on dev")
+    p.add_argument("--fit-file", default="", help="file in data/ to fit on (default train_file; never a test set)")
+    p.add_argument("--fit-samples", type=int, default=2000)
+    p.add_argument("--max-rows", type=int, default=0, help="wrong_none rows per edit (rome 64, memit 128)")
+    p.add_argument("--lam", type=float, default=None, help="ridge of rome, covariance weight of memit")
+    p.add_argument("--mix", default="", help="arith: candidates 'runA:1,runB:0.5;runA:0.5'")
+    p.add_argument("--fit-batch", type=int, default=4)
+    p.add_argument("--fit-token-budget", type=int, default=6000)
+    p.add_argument("--train-batch-size", type=int, default=12, help="spectrum: training batch")
+    p.add_argument("--train-token-budget", type=int, default=7000, help="spectrum: training token budget")
+    p = add("attribute", run, think)
+    p.add_argument("--samples", type=int, default=2000)
+    p.add_argument("--file", default="", help="file in data/ (default train_file without dev and test ids)")
+    p.add_argument("--set", default="", help="a frozen test set, read only (the result never feeds an edit)")
+    p.add_argument("--batch-size", type=int, default=8)
+    p.add_argument("--token-budget", type=int, default=12000)
+    p.add_argument("--grad-batch", type=int, default=2)
+    p.add_argument("--top", type=int, default=200)
+    p.add_argument("--patch-rows", type=int, default=128)
+    p.add_argument("--no-steer", action="store_true")
+    p.add_argument("--device", default="cuda", choices=["cuda", "cpu"])
+    p = add("live", run)
+    p.add_argument("edit", help='one JSON line, e.g. \'{"op": "lora_scale", "factor": 0.8, "at_step": 400}\'')
     add("runs")
     sub.add_parser("selftest")
     a = ap.parse_args(argv)
@@ -430,7 +570,7 @@ def main(argv=None):
     t = task_mod.load(a.task)
     t0 = time.time()
     globals()["cmd_" + a.cmd](t, a)
-    if a.cmd not in ("runs", "compare") and getattr(a, "step", "") not in ("status", "pending"):
+    if a.cmd not in ("runs", "compare", "live") and getattr(a, "step", "") not in ("status", "pending"):
         print(f"done in {time.time() - t0:.0f} s", flush=True)
 
 

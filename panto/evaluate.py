@@ -106,6 +106,19 @@ def evaluate(task, run_dir, adapter, think=True, guard=False, sets=None, batch_s
     return results
 
 
+def dev_score(task, model, tok, rows, think=True, guard=True, batch_size=16, token_budget=16000):
+    """Batched greedy decoding on rows (the dev split). Returns the "all" counts of task.aggregate, no files."""
+    prompts = [task.prompt(tok, r, think) for r in rows]
+    lens = [len(tok(p, add_special_tokens=False).input_ids) for p in prompts]
+    outs = [None] * len(rows)
+    for idx in batches_by_length(lens, batch_size, token_budget):
+        guards = [task.guard(tok, rows[i], think) for i in idx] if guard else None
+        for i, o in zip(idx, decode_batch(model, tok, [prompts[i] for i in idx], task, think, guards)):
+            outs[i] = o
+    scores = [task.score(r, o["output"]) for r, o in zip(rows, outs)]
+    return task.aggregate(rows, scores)["all"]
+
+
 def bench(task, run_dir, adapter, think=True, guard=True, n=40, dev=None, set_name=None, model=None, tok=None):
     spec = task.spec
     dev = dev or device()
