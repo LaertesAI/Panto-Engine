@@ -201,6 +201,28 @@ Open pull requests, chained. PRs 1 and 2 go onto `engine-0.1`, PRs 3 to 5 each o
 | 4 | `feat/idle` | `feat/layers` | panto sleep idle mode: dream while the PC is idle |
 | 5 | `feat/goal` | `feat/idle` | panto goal: autonomous day rounds and sealed sets |
 
+## Chronos: training on the owner's own failed calls
+
+`panto chronos` turns failed tool calls from recorded Penelope sessions into verified training rows. The recorder is a
+switch of Penelope (`recorder: "on"`, off by default, local file, nothing sent).
+
+1. Record. Work as usual with the recorder on. Penelope writes `.penelope/recorder/SESSION.jsonl`.
+2. Export. `penelope replay checkpoints --owner --out checkpoints.jsonl` writes one checkpoint per failed step. Without
+   `--owner` the lines say `"source": "local"` and Chronos refuses them.
+3. Generate and check. Put `"checkpoints": "checkpoints.jsonl"` into `task.json`, let the task class extend
+   `panto.tasks.chronos.ChronosTask`, then `panto chronos --task TASK --n 4 [--run ID] [--penelope-bin PATH]`. The local
+   student writes N other calls per checkpoint. `penelope replay verify` checks each one offline (known tool, schema
+   met, not the failed call, not a call that failed in the recording). Only calls with exit code 0 are appended to
+   `data/candidates.jsonl` as rows with `gold`, `kind: "call"`, `source: "chronos"` and `checkpoint: "SESSION:STEP"`.
+4. `panto filter TASK`, then `panto train TASK --run ID`, unchanged.
+
+A checkpoint whose failure was a failed test run gives exit 3 ("needs a test run"), never a candidate. A schema check
+says a call is well formed, not that it solves the task.
+
+Data rule: data of users never enters the training of the Laertes models. Only the owner's own sessions do.
+`panto/tasks/chronos.py` refuses every checkpoint without `"source": "owner"` and says why. The tests are in
+`tests/test_chronos.py`; the test with the real binary runs when `PENELOPE_BIN` is set.
+
 ## Use
 
 ```bash
