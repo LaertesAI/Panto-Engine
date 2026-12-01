@@ -1,0 +1,25 @@
+{
+  "name": "tiresias-mini",
+  "role": "Request Router & Escalation Decisions",
+  "module": "tiresias_task.py",
+  "class": "TiresiasTask",
+  "student": "Qwen/Qwen3-0.6B",
+  "teacher": "Qwen/Qwen3-1.7B",
+  "teacher_4bit": true,
+  "data": "data",
+  "runs": "runs",
+  "cache": "~/.cache/laertes/panto/tiresias-mini",
+  "train_file": "train.jsonl",
+  "test_sets": {
+    "main": "test_main.jsonl"
+  },
+  "sealed_sets": {
+    "final": "sealed_final.jsonl"
+  },
+  "sealed_max_uses": 3,
+  "datasets": [
+    "penelope_router_traces",
+    "when2call"
+  ],
+  "format": "qwen3_native"
+}

@@ -1,0 +1,26 @@
+{
+  "name": "nostos-standard",
+  "role": "Tool-Calling & Agent Routing",
+  "module": "nostos_task.py",
+  "class": "NostosTask",
+  "student": "Qwen/Qwen3-1.7B",
+  "teacher": "Qwen/Qwen3-4B",
+  "teacher_4bit": true,
+  "data": "data",
+  "runs": "runs",
+  "cache": "~/.cache/laertes/panto/nostos-standard",
+  "train_file": "train.jsonl",
+  "test_sets": {
+    "main": "test_main.jsonl"
+  },
+  "sealed_sets": {
+    "final": "sealed_final.jsonl"
+  },
+  "sealed_max_uses": 3,
+  "datasets": [
+    "bfcl",
+    "when2call",
+    "penelope_traces"
+  ],
+  "format": "qwen3_native"
+}

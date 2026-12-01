@@ -164,6 +164,18 @@ def parse_layers(text):
     return sorted(out) or None
 
 
+def cmd_distill(t, a):
+    from . import distill
+    data_files = [os.path.join(t.spec.path("data"), t.spec["train_file"])]
+    if a.data:
+        data_files = [os.path.join(t.spec.path("data"), a.data)]
+    soft_in = os.path.join(t.spec.path("cache"), a.soft_from, "teacher_soft.pt") if a.soft_from else None
+    out_dir = a.out or os.path.join(t.spec.path("cache"), f"pruned_v{a.target_vocab}")
+    soft_out = os.path.join(out_dir, "teacher_soft_pruned.pt") if soft_in else None
+    distill.prune_vocab(t.spec["student"], data_files, out_dir, target_vocab=a.target_vocab,
+                        keep_ascii=not a.no_ascii_keep, soft_in=soft_in, soft_out=soft_out)
+
+
 def cmd_train(t, a):
     from . import train
     rd = _run_dir(t, a.run)
@@ -185,7 +197,9 @@ def cmd_train(t, a):
               stability_lr=a.stability_lr, guard_project=a.guard_project or None,
               guard_k=a.guard_k, guard_strength=a.guard_strength, guard_side=a.guard_side,
               guard_act=a.guard_act or None,
-              loop_band=a.loop_band or None, loop_steps=a.loop_steps, loop_lora_rank=a.loop_lora_rank)
+              loop_band=a.loop_band or None, loop_steps=a.loop_steps, loop_lora_rank=a.loop_lora_rank,
+              checkpoint_every=a.checkpoint_every, resume=a.resume,
+              vocab_prune=a.vocab_prune, unfreeze_embeddings=a.unfreeze_embeddings, distill_temp=a.distill_temp)
 
 
 def cmd_weightmap(t, a):
@@ -321,11 +335,8 @@ def cmd_loop(t, a):
     _gpu()
     train.run(t, rd, os.path.join(cache, "adapter"), mode=a.mode, think=think, epochs=a.epochs, lr=a.lr,
               seed=a.seed, weight=a.weight, rank=a.rank, soft_path=soft, batch_size=a.batch_size,
-<<<<<<< HEAD
-              token_budget=a.token_budget, exclude_ids=_exclude(t, a))
-=======
-              token_budget=a.token_budget, early_stop=a.early_stop, stability_lr=a.stability_lr)
->>>>>>> origin/feat/weightmap-suite
+              token_budget=a.token_budget, exclude_ids=_exclude(t, a), early_stop=a.early_stop,
+              stability_lr=a.stability_lr, checkpoint_every=a.checkpoint_every, resume=a.resume)
     import gc
     import torch
     gc.collect()
@@ -509,7 +520,17 @@ def main(argv=None):
                            p.add_argument("--loop-steps", type=int, default=2,
                                           help="number of loop passes for --loop-band (default 2)"),
                            p.add_argument("--loop-lora-rank", type=int, default=0,
-                                          help="optional per-loop LoopLoRA rank inside --loop-band (0 = off)"))
+                                          help="optional per-loop LoopLoRA rank inside --loop-band (0 = off)"),
+                           p.add_argument("--checkpoint-every", type=int, default=0,
+                                          help="save resumable adapter + optimizer checkpoint every N steps (0 = off)"),
+                           p.add_argument("--resume", action="store_true",
+                                          help="resume training from checkpoint.pt in the adapter folder if present"),
+                           p.add_argument("--vocab-prune", type=int, default=0,
+                                          help="prune student vocabulary to N domain tokens before training (0 = off)"),
+                           p.add_argument("--unfreeze-embeddings", action="store_true",
+                                          help="keep embed_tokens and lm_head trainable during LoRA recovery"),
+                           p.add_argument("--distill-temp", type=float, default=1.0,
+                                          help="temperature T for soft-label KL distillation (T^2 * KL)"))
     p = add("data")
     p.add_argument("--split", choices=["test", "train", "dev"], required=True)
     p.add_argument("--n", type=int, default=400)
@@ -560,6 +581,12 @@ def main(argv=None):
     p.add_argument("--batch-size", type=int, default=6)
     p.add_argument("--token-budget", type=int, default=4000)
     p.add_argument("--seed", type=int, default=0)
+    p = add("distill")
+    p.add_argument("--target-vocab", type=int, default=49152, help="target pruned vocabulary size")
+    p.add_argument("--out", default="", help="output directory for pruned model (default: <cache>/pruned_vN)")
+    p.add_argument("--data", default="", help="training jsonl in data/ to count token frequencies")
+    p.add_argument("--soft-from", default=None, help="optional run id whose teacher_soft.pt should be remapped")
+    p.add_argument("--no-ascii-keep", action="store_true", help="do not force-keep all short ASCII code tokens")
     p = add("eval", run, think, limit)
     p.add_argument("--guard", action="store_true")
     p.add_argument("--sets", default="")

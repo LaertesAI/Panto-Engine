@@ -8,6 +8,16 @@ def device():
     return "cuda" if torch.cuda.is_available() else "cpu"
 
 
+def cuda_dtype(dev=None):
+    """bfloat16 on Ampere+ GPUs (L4/A100/RTX 30+), float16 on Turing/Volta (Colab T4), float32 on CPU."""
+    dev = dev or device()
+    if dev != "cuda":
+        return torch.float32
+    if torch.cuda.is_available() and getattr(torch.cuda, "is_bf16_supported", lambda: False)():
+        return torch.bfloat16
+    return torch.float16
+
+
 def load_tok(model_id):
     from transformers import AutoTokenizer
     tok = AutoTokenizer.from_pretrained(model_id)
@@ -48,10 +58,10 @@ def scale_lora(m, scale):
 
 
 def load_student(model_id, adapter=None, dev=None, merge=True):
-    """The student in bfloat16 on the GPU (float32 on the CPU), with an adapter merged into the weights."""
+    """The student in bf16/fp16 on the GPU (float32 on the CPU), with an adapter merged into the weights."""
     from transformers import AutoModelForCausalLM
     dev = dev or device()
-    dtype = torch.bfloat16 if dev == "cuda" else torch.float32
+    dtype = cuda_dtype(dev)
     if adapter and is_model_dir(adapter):                 # a merged model folder (panto edit): no adapter to apply
         model_id, adapter = adapter, None
     if os.environ.get("PANTO_STUDENT_4BIT") == "1" and dev == "cuda" and not adapter:
@@ -72,12 +82,13 @@ def load_student(model_id, adapter=None, dev=None, merge=True):
 
 def load_teacher(model_id, four_bit=True):
     from transformers import AutoModelForCausalLM
+    dt = cuda_dtype("cuda")
     if not four_bit:
-        return AutoModelForCausalLM.from_pretrained(model_id, dtype=torch.bfloat16, attn_implementation="sdpa").cuda().eval()
+        return AutoModelForCausalLM.from_pretrained(model_id, dtype=dt, attn_implementation="sdpa").cuda().eval()
     from transformers import BitsAndBytesConfig
-    q = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type="nf4", bnb_4bit_compute_dtype=torch.bfloat16)
+    q = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type="nf4", bnb_4bit_compute_dtype=dt)
     return AutoModelForCausalLM.from_pretrained(model_id, quantization_config=q, device_map={"": 0},
-                                                dtype=torch.bfloat16, attn_implementation="sdpa").eval()
+                                                dtype=dt, attn_implementation="sdpa").eval()
 
 
 def export_merged(model_id, adapter, out_dir):

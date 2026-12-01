@@ -1,0 +1,18 @@
+{
+  "cycle": "dream",
+  "slices": 4,
+  "targets": {
+    "de": 90.0,
+    "code": 90.0
+  },
+  "beat": {
+    "model": "Qwen/Qwen3-0.6B",
+    "margin": 15.0
+  },
+  "base_config": {
+    "--lr": "2e-4",
+    "--anchor": "0.3",
+    "--batch-size": "32",
+    "--token-budget": "24000"
+  }
+}

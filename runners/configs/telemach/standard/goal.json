@@ -1,0 +1,17 @@
+{
+  "cycle": "dream",
+  "slices": 4,
+  "targets": {
+    "main": 90.0
+  },
+  "beat": {
+    "model": "Qwen/Qwen2.5-Coder-7B-Instruct",
+    "margin": 15.0
+  },
+  "base_config": {
+    "--lr": "1e-4",
+    "--anchor": "0.3",
+    "--batch-size": "12",
+    "--token-budget": "16000"
+  }
+}

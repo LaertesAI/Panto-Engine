@@ -1,0 +1,27 @@
+{
+  "name": "utis-mini",
+  "role": "Privacy & PII Redaction (DE/EN + Code Secrets)",
+  "module": "utis_task.py",
+  "class": "UtisTask",
+  "student": "Qwen/Qwen3-0.6B",
+  "teacher": "Qwen/Qwen3-1.7B",
+  "teacher_4bit": true,
+  "data": "data",
+  "runs": "runs",
+  "cache": "~/.cache/laertes/panto/utis-mini",
+  "train_file": "train.jsonl",
+  "test_sets": {
+    "de": "test_de.jsonl",
+    "code": "test_code.jsonl"
+  },
+  "sealed_sets": {
+    "final": "sealed_final.jsonl"
+  },
+  "sealed_max_uses": 3,
+  "datasets": [
+    "ai4privacy/pii-masking-400k",
+    "gretelai/gretel-pii-masking-en-v1",
+    "bigcode/bigcode-pii-dataset-training"
+  ],
+  "format": "qwen3_native"
+}

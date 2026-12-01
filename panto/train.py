@@ -31,9 +31,9 @@ import torch
 from torch.utils.checkpoint import checkpoint
 
 from . import pause
-from .gpu import Timer, log_job, peak_mib
+from .gpu import Timer, log_job, peak_mib, vram_gb
 from .io import file_hash, now, read_jsonl, write_json
-from .models import end_text, inner_and_head, load_student, load_tok
+from .models import cuda_dtype, end_text, inner_and_head, load_student, load_tok
 
 CHUNK = 192
 ANCHOR_CHUNK = int(os.environ.get("PANTO_ANCHOR_CHUNK", "48"))  # 48 x 151936 x 4 B = 29 MB each; lower via PANTO_ANCHOR_CHUNK=24
@@ -163,8 +163,23 @@ def unfreeze_stage(step, total, n_layers, k):
     return set(range(max(0, n_layers - k * (s + 1)), n_layers))
 
 
-def _kl_chunk(head, h, tix, tlp):
-    lps = torch.log_softmax(head(h).float(), -1)
+def _chunks_for_vram():
+    """Scale CE/KL and anchor chunk sizes for larger GPUs (Colab T4 16 GB, L4 24 GB, A100 40+ GB) while keeping 6 GB safe."""
+    gb = vram_gb()
+    if gb >= 22.0:
+        return 512, 128
+    if gb >= 14.0:
+        return 384, 96
+    return CHUNK, ANCHOR_CHUNK
+
+
+def _kl_chunk(head, h, tix, tlp, temp=1.0):
+    logits = head(h).float()
+    if temp != 1.0:
+        lps = torch.log_softmax(logits / temp, -1)
+        pt = torch.softmax(tlp / temp, -1)
+        return (temp * temp) * (pt * (torch.log(pt + 1e-12) - lps.gather(-1, tix))).sum()
+    lps = torch.log_softmax(logits, -1)
     pt = torch.softmax(tlp, -1)                          # teacher top k, scaled to sum 1
     return (pt * (torch.log(pt + 1e-12) - lps.gather(-1, tix))).sum()
 
@@ -176,7 +191,7 @@ def _anchor_chunk(head, h, h0):
     return torch.nn.functional.kl_div(lps, lp0, reduction="sum", log_target=True)
 
 
-def batch_loss(model, batch, dev, weight, anchor=0.0):
+def batch_loss(model, batch, dev, weight, anchor=0.0, distill_temp=1.0):
     inner, head = inner_and_head(model)
     L = max(len(b["ids"]) for b in batch)
     ids = torch.full((len(batch), L), 0, dtype=torch.long)
@@ -195,20 +210,21 @@ def batch_loss(model, batch, dev, weight, anchor=0.0):
             ts.append(torch.tensor(b["ids"][p0:p0 + m], device=dev))
             if weighted:
                 ws.append(torch.tensor(b.get("w", [1.0] * m), device=dev))
+    chunk_sz, anchor_chunk_sz = _chunks_for_vram()
     if hs:
         hs, ts = torch.cat(hs), torch.cat(ts)
         ws = torch.cat(ws) if weighted else None
-        for c in range(0, hs.shape[0], CHUNK):
-            wc = ws[c:c + CHUNK] if weighted else None
-            ce = ce + checkpoint(_ce_chunk, head, hs[c:c + CHUNK], ts[c:c + CHUNK], wc, use_reentrant=False)
+        for c in range(0, hs.shape[0], chunk_sz):
+            wc = ws[c:c + chunk_sz] if weighted else None
+            ce = ce + checkpoint(_ce_chunk, head, hs[c:c + chunk_sz], ts[c:c + chunk_sz], wc, use_reentrant=False)
         n_ce = hs.shape[0]
     soft = [(i, b) for i, b in enumerate(batch) if b.get("soft") is not None]
     if soft and weight > 0:
         hs = torch.cat([h[i, b["p0"] - 1:b["p0"] - 1 + b["m"]] for i, b in soft])
         tix = torch.cat([b["soft"][0] for _, b in soft]).to(dev).long()
         tlp = torch.cat([b["soft"][1] for _, b in soft]).to(dev).float()
-        for c in range(0, hs.shape[0], CHUNK):
-            kl = kl + checkpoint(_kl_chunk, head, hs[c:c + CHUNK], tix[c:c + CHUNK], tlp[c:c + CHUNK], use_reentrant=False)
+        for c in range(0, hs.shape[0], chunk_sz):
+            kl = kl + checkpoint(_kl_chunk, head, hs[c:c + chunk_sz], tix[c:c + chunk_sz], tlp[c:c + chunk_sz], distill_temp, use_reentrant=False)
         n_kl = hs.shape[0]
     loss = (ce / max(1, n_ce) if n_ce else 0.0) + (weight * kl / max(1, n_kl) if n_kl else 0.0)
     anc = [(i, b) for i, b in enumerate(batch) if b.get("anchor")]
@@ -218,8 +234,8 @@ def batch_loss(model, batch, dev, weight, anchor=0.0):
         hs = torch.cat([h[i, b["p0"] - 1:b["p0"] - 1 + b["m"]] for i, b in anc])
         h0s = torch.cat([h0[i, b["p0"] - 1:b["p0"] - 1 + b["m"]] for i, b in anc])
         ak = 0.0
-        for c in range(0, hs.shape[0], ANCHOR_CHUNK):
-            ak = ak + checkpoint(_anchor_chunk, head, hs[c:c + ANCHOR_CHUNK], h0s[c:c + ANCHOR_CHUNK], use_reentrant=False)
+        for c in range(0, hs.shape[0], anchor_chunk_sz):
+            ak = ak + checkpoint(_anchor_chunk, head, hs[c:c + anchor_chunk_sz], h0s[c:c + anchor_chunk_sz], use_reentrant=False)
         loss = loss + anchor * ak / hs.shape[0]
     return loss, n_ce, n_kl
 
@@ -239,7 +255,8 @@ def run(task, run_dir, out_dir, mode="mix", think=True, epochs=1, lr=3e-4, seed=
         ckpt_dir=None, ckpt_every_s=900, modules=None, exclude_ids=None, auto=None,
         offload_opt=None, map_every=None, map_guard=None, early_stop=False,
         stability_lr=False, guard_project=None, guard_k=None, guard_strength=None, guard_side=None,
-        guard_act=None, loop_band=None, loop_steps=2, loop_lora_rank=0):
+        guard_act=None, loop_band=None, loop_steps=2, loop_lora_rank=0,
+        checkpoint_every=0, resume=False, vocab_prune=0, unfreeze_embeddings=False, distill_temp=1.0):
     """layers: decoder layer indices that get LoRA (all if None). modules: {layer: [module names]} for LoRA on
     exactly those modules (edit plans laser and spectrum); layers and modules exclude each other."""
     if layers and modules:
@@ -248,6 +265,17 @@ def run(task, run_dir, out_dir, mode="mix", think=True, epochs=1, lr=3e-4, seed=
     spec = task.spec
     t0 = time.time()
     data_file = data_file or os.path.join(spec.path("data"), spec["train_file"])
+    student_id = spec["student"]
+    if vocab_prune and vocab_prune > 0:
+        from .distill import prune_vocab
+        pruned_dir = os.path.join(spec.path("cache"), f"pruned_v{vocab_prune}")
+        pruned_soft = os.path.join(pruned_dir, "teacher_soft_pruned.pt") if (soft_path and os.path.exists(soft_path)) else None
+        if not os.path.isfile(os.path.join(pruned_dir, "vocab_map.json")):
+            prune_vocab(student_id, [data_file], pruned_dir, target_vocab=vocab_prune, soft_in=soft_path, soft_out=pruned_soft)
+        student_id = pruned_dir
+        if pruned_soft and os.path.isfile(pruned_soft):
+            soft_path = pruned_soft
+        unfreeze_embeddings = True
     rows_given = None if rows is None else f"{len(rows)} rows passed in"
     rows = read_jsonl(data_file) if rows is None else rows
     n_excluded = 0
@@ -257,7 +285,7 @@ def run(task, run_dir, out_dir, mode="mix", think=True, epochs=1, lr=3e-4, seed=
         n_excluded = n0 - len(rows)
     if limit:
         rows = rows[:limit]
-    tok = load_tok(spec["student"])
+    tok = load_tok(student_id)
     eot = end_text(tok)
     soft = torch.load(soft_path) if (soft_path and mode != "gold") else {}
     over = {t["id"]: t["target"] for t in read_jsonl(targets_file)} if targets_file else {}
@@ -292,20 +320,24 @@ def run(task, run_dir, out_dir, mode="mix", think=True, epochs=1, lr=3e-4, seed=
         batches.append(order[i:i + bs])
         i += bs
     dev = "cuda"
-    model = load_student(spec["student"])
+    model = load_student(student_id)
     model.config.use_cache = False
-    model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+    # Disable gradient checkpointing automatically on >=14 GB GPUs (L4/T4/A100) for ~30-40% faster steps unless forced.
+    use_gc = os.environ.get("PANTO_GRAD_CKPT", "auto").lower()
+    if use_gc == "1" or (use_gc == "auto" and vram_gb() < 14.0):
+        model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
     model.enable_input_require_grads()
     random.seed(seed)
     torch.manual_seed(seed)
     n_layers = model.config.num_hidden_layers
+    save_mods = ["embed_tokens", "lm_head"] if unfreeze_embeddings else None
     if modules:
         cfg = LoraConfig(r=rank, lora_alpha=2 * rank, lora_dropout=0.05, target_modules=lora_targets(modules),
-                         bias="none", task_type="CAUSAL_LM")
+                         bias="none", task_type="CAUSAL_LM", modules_to_save=save_mods)
     else:
         cfg = LoraConfig(r=rank, lora_alpha=2 * rank, lora_dropout=0.05, target_modules=LORA_TARGETS, bias="none",
                          task_type="CAUSAL_LM", layers_to_transform=sorted(layers) if layers else None,
-                         layers_pattern="layers" if layers else None)
+                         layers_pattern="layers" if layers else None, modules_to_save=save_mods)
     pm = get_peft_model(model, cfg)
     pm.train()
     loop_band_mod = None
@@ -351,6 +383,9 @@ def run(task, run_dir, out_dir, mode="mix", think=True, epochs=1, lr=3e-4, seed=
     warm = max(1, int(0.05 * total))
     sched = torch.optim.lr_scheduler.LambdaLR(
         opt, lambda s: min(1.0, (s + 1) / warm) * (0.1 + 0.9 * 0.5 * (1 + math.cos(math.pi * min(1.0, s / total)))))
+    amp_dtype = cuda_dtype(dev)
+    scaler = torch.amp.GradScaler("cuda", enabled=(amp_dtype == torch.float16))
+    ckpt_path = os.path.join(out_dir, "checkpoint.pt")
     rng = random.Random(seed)
     log, step, tokens, prior_s = [], 0, 0, 0.0
     ck = os.path.join(ckpt_dir, "ckpt.pt") if ckpt_dir else None
@@ -370,6 +405,21 @@ def run(task, run_dir, out_dir, mode="mix", think=True, epochs=1, lr=3e-4, seed=
         if c["cuda_rng"] is not None and torch.cuda.is_available():
             torch.cuda.set_rng_state_all(c["cuda_rng"])
         print(f"resumed at step {step}/{total} from {ck}", flush=True)
+    elif resume and os.path.isfile(ckpt_path):
+        from peft import PeftModel
+        c = torch.load(ckpt_path, map_location=dev)
+        pm = PeftModel.from_pretrained(model, out_dir, is_trainable=True)
+        pm.train()
+        params = [p for p in pm.parameters() if p.requires_grad]
+        opt = torch.optim.AdamW(params, lr=lr, weight_decay=0.0)
+        sched = torch.optim.lr_scheduler.LambdaLR(
+            opt, lambda s: min(1.0, (s + 1) / warm) * (0.1 + 0.9 * 0.5 * (1 + math.cos(math.pi * min(1.0, s / total)))))
+        opt.load_state_dict(c["opt"])
+        sched.load_state_dict(c["sched"])
+        step = int(c.get("step", 0))
+        tokens = int(c.get("tokens", 0))
+        log = list(c.get("log", []))
+        print(f"Resumed from {ckpt_path} at step {step}/{total}", flush=True)
     early_stopped_at = None
     guard_project = guard_project or os.environ.get("PANTO_GUARD_PROJECT") or None
     guard_act = guard_act or os.environ.get("PANTO_GUARD_ACT") or None
@@ -397,7 +447,7 @@ def run(task, run_dir, out_dir, mode="mix", think=True, epochs=1, lr=3e-4, seed=
     torch.cuda.reset_peak_memory_stats()
     print(f"{len(ex)} examples ({aligned} with teacher labels, {replaced} with replaced targets, "
           f"{sum(e['anchor'] for e in ex)} anchored at {anchor}), {len(batches)} batches, {total} steps, mode {mode}, "
-          f"think {think}", flush=True)
+          f"think {think}, dtype {amp_dtype}", flush=True)
     with Timer() as t:
         for ep in range(epochs):
             bo = list(range(len(batches)))
@@ -414,9 +464,11 @@ def run(task, run_dir, out_dir, mode="mix", think=True, epochs=1, lr=3e-4, seed=
                         print(f"step {step}: LoRA learns in layers {min(st)} to {max(st)}", flush=True)
                         set_trainable_layers(pm, st)
                 batch = [ex[i] for i in batches[b]]
-                with torch.autocast("cuda", dtype=torch.bfloat16):
-                    loss, n_ce, n_kl = batch_loss(pm, batch, dev, weight if mode != "gold" else 0.0, anchor)
-                loss.backward()
+                with torch.autocast("cuda", dtype=amp_dtype):
+                    loss, n_ce, n_kl = batch_loss(pm, batch, dev, weight if mode != "gold" else 0.0, anchor, distill_temp=distill_temp)
+                scaler.scale(loss).backward()
+                if scaler.is_enabled():
+                    scaler.unscale_(opt)
                 if mapper:
                     sc = {}
                     for e in batch:
@@ -429,9 +481,11 @@ def run(task, run_dir, out_dir, mode="mix", think=True, epochs=1, lr=3e-4, seed=
                 torch.nn.utils.clip_grad_norm_([p for p in params if p.grad is not None], 1.0)
                 if stab:
                     with stab.scaled_lr(opt):
-                        opt.step()
+                        scaler.step(opt) if scaler.is_enabled() else opt.step()
                 else:
-                    opt.step()
+                    scaler.step(opt) if scaler.is_enabled() else opt.step()
+                if scaler.is_enabled():
+                    scaler.update()
                 if gproj:
                     gproj.after_step(opt)                 # Adam rescales per entry; also fixes the CPU master copies
                 sched.step()
@@ -456,6 +510,14 @@ def run(task, run_dir, out_dir, mode="mix", think=True, epochs=1, lr=3e-4, seed=
                     last_save = time.time()
                     if pause.requested():
                         pause.exit_paused(f"train at step {step}/{total}, saved to {ck}")
+                if checkpoint_every and not probe and step % checkpoint_every == 0 and step < total:
+                    os.makedirs(out_dir, exist_ok=True)
+                    pm.save_pretrained(out_dir)
+                    tmp = ckpt_path + ".tmp"
+                    torch.save({"step": step, "tokens": tokens, "log": log,
+                                "opt": opt.state_dict(), "sched": sched.state_dict()}, tmp)
+                    os.replace(tmp, ckpt_path)
+                    print(f"checkpoint saved at step {step}/{total} -> {out_dir}", flush=True)
                 if probe and step >= probe:
                     break
             if (probe and step >= probe) or early_stopped_at is not None:
@@ -492,6 +554,11 @@ def run(task, run_dir, out_dir, mode="mix", think=True, epochs=1, lr=3e-4, seed=
         return meta
     pm.save_pretrained(out_dir)
     live.save(out_dir)
+    if os.path.isfile(ckpt_path):
+        try:
+            os.remove(ckpt_path)
+        except OSError:
+            pass
     write_json(os.path.join(run_dir, "train.json"), meta)
     if ck and os.path.exists(ck):
         os.remove(ck)

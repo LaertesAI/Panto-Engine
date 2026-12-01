@@ -1,0 +1,25 @@
+{
+  "name": "klea-mini",
+  "role": "Dataset Filtering & Quality Gate",
+  "module": "klea_task.py",
+  "class": "KleaTask",
+  "student": "Qwen/Qwen3-0.6B",
+  "teacher": "Qwen/Qwen3-1.7B",
+  "teacher_4bit": true,
+  "data": "data",
+  "runs": "runs",
+  "cache": "~/.cache/laertes/panto/klea-mini",
+  "train_file": "train.jsonl",
+  "test_sets": {
+    "main": "test_main.jsonl"
+  },
+  "sealed_sets": {
+    "final": "sealed_final.jsonl"
+  },
+  "sealed_max_uses": 3,
+  "datasets": [
+    "penelope_filter_labels",
+    "synthetic_corruptions"
+  ],
+  "format": "qwen3_native"
+}

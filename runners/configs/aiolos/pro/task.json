@@ -1,0 +1,25 @@
+{
+  "name": "aiolos-pro",
+  "role": "Tool-Output Compression & Summarization",
+  "module": "aiolos_task.py",
+  "class": "AiolosTask",
+  "student": "Qwen/Qwen3-4B",
+  "teacher": "Qwen/Qwen3-8B",
+  "teacher_4bit": true,
+  "data": "data",
+  "runs": "runs",
+  "cache": "~/.cache/laertes/panto/aiolos-pro",
+  "train_file": "train.jsonl",
+  "test_sets": {
+    "main": "test_main.jsonl"
+  },
+  "sealed_sets": {
+    "final": "sealed_final.jsonl"
+  },
+  "sealed_max_uses": 3,
+  "datasets": [
+    "penelope_tool_outputs",
+    "build_test_logs"
+  ],
+  "format": "qwen3_native"
+}
