@@ -42,6 +42,7 @@ def pick(logits, temperature=0.0, gen=None):
     return int(torch.multinomial(torch.softmax(logits / temperature, -1), 1, generator=gen))
 
 
+@torch.no_grad()
 def decode_batch(model, tok, prompts, task, think=True, guards=None, max_new=160, temperature=0.0, gen=None):
     """Batched decoding, left padded. temperature > 0 samples (panto sleep practice), gen is a torch.Generator on the
     model's device for repeatable samples."""
@@ -60,7 +61,7 @@ def decode_batch(model, tok, prompts, task, think=True, guards=None, max_new=160
     bias, call_id, none_id = call_bias(tok)
     out = model(input_ids=inp, attention_mask=att, position_ids=pos, use_cache=True, logits_to_keep=1)
     cache, logits = out.past_key_values, out.logits[:, -1].float()
-    gen = [[] for _ in range(B)]
+    out_ids = [[] for _ in range(B)]
     texts = [""] * B
     done = [False] * B
     ended = [False] * B
@@ -80,8 +81,8 @@ def decode_batch(model, tok, prompts, task, think=True, guards=None, max_new=160
                 done[b], ended[b] = True, True
                 nxt.append(tok.pad_token_id)
                 continue
-            gen[b].append(t)
-            texts[b] = tok.decode(gen[b], skip_special_tokens=True)
+            out_ids[b].append(t)
+            texts[b] = tok.decode(out_ids[b], skip_special_tokens=True)
             if task.finished(texts[b], think):
                 done[b] = True
             nxt.append(t)
@@ -92,7 +93,7 @@ def decode_batch(model, tok, prompts, task, think=True, guards=None, max_new=160
         last_pos = last_pos + 1
         out = model(input_ids=step_ids, attention_mask=att, position_ids=last_pos, past_key_values=cache, use_cache=True)
         cache, logits = out.past_key_values, out.logits[:, -1].float()
-    return [dict(output=texts[b], ended=ended[b] or task.finished(texts[b], think), new_tokens=len(gen[b]))
+    return [dict(output=texts[b], ended=ended[b] or task.finished(texts[b], think), new_tokens=len(out_ids[b]))
             for b in range(B)]
 
 
