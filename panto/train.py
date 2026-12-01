@@ -33,8 +33,51 @@ from .io import file_hash, now, read_jsonl, write_json
 from .models import end_text, inner_and_head, load_student, load_tok
 
 CHUNK = 192
-ANCHOR_CHUNK = 48       # the anchor holds two full-vocabulary log softmax tensors per chunk: 48 x 151936 x 4 B = 29 MB each
+ANCHOR_CHUNK = int(os.environ.get("PANTO_ANCHOR_CHUNK", "48"))  # 48 x 151936 x 4 B = 29 MB each; lower via PANTO_ANCHOR_CHUNK=24
 LORA_TARGETS = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
+
+
+class PinnedOffloadAdamW:
+    """Paper 92: keeps AdamW optimizer states in pinned CPU RAM for LoRA parameters (~0.22% step overhead on PCIe 3.0 x8)."""
+
+    def __init__(self, gpu_params, lr=3e-4, weight_decay=0.0):
+        self.gpu_params = list(gpu_params)
+        pin = torch.cuda.is_available()
+        self.cpu_params = []
+        for p in self.gpu_params:
+            cp = p.detach().to("cpu", dtype=torch.float32)
+            if pin:
+                cp = cp.pin_memory()
+            cp.requires_grad_(True)
+            self.cpu_params.append(cp)
+        self.opt = torch.optim.AdamW(self.cpu_params, lr=lr, weight_decay=weight_decay)
+        self.param_groups = self.opt.param_groups
+
+    def zero_grad(self, set_to_none=True):
+        for p in self.gpu_params:
+            if set_to_none:
+                p.grad = None
+            elif p.grad is not None:
+                p.grad.zero_()
+        self.opt.zero_grad(set_to_none=set_to_none)
+
+    @torch.no_grad()
+    def step(self):
+        for gp, cp in zip(self.gpu_params, self.cpu_params):
+            if gp.grad is not None:
+                cp.grad = gp.grad.detach().to("cpu", dtype=torch.float32)
+            else:
+                cp.grad = None
+        self.opt.step()
+        for gp, cp in zip(self.gpu_params, self.cpu_params):
+            if gp.requires_grad:
+                gp.copy_(cp.to(dtype=gp.dtype), non_blocking=True)
+
+    def state_dict(self):
+        return self.opt.state_dict()
+
+    def load_state_dict(self, sd):
+        self.opt.load_state_dict(sd)
 
 
 def _ce_chunk(head, h, t, w=None):
@@ -156,7 +199,8 @@ def _save_ckpt(path, pm, opt, sched, step, tokens, log, seconds, sig):
 
 def run(task, run_dir, out_dir, mode="mix", think=True, epochs=1, lr=3e-4, seed=0, weight=0.5, rank=16,
         batch_size=12, token_budget=7000, soft_path=None, data_file=None, probe=0, limit=0, anchor=0.0,
-        anchor_sources=None, targets_file=None, rows=None, layers=None, unfreeze=0, decision_weight=1.0, ckpt_dir=None, ckpt_every_s=900):
+        anchor_sources=None, targets_file=None, rows=None, layers=None, unfreeze=0, decision_weight=1.0,
+        ckpt_dir=None, ckpt_every_s=900, offload_opt=None):
     from peft import LoraConfig, get_peft_model
     spec = task.spec
     t0 = time.time()
@@ -212,7 +256,12 @@ def run(task, run_dir, out_dir, mode="mix", think=True, epochs=1, lr=3e-4, seed=
     pm = get_peft_model(model, cfg)
     pm.train()
     params = [p for p in pm.parameters() if p.requires_grad]   # every LoRA tensor; frozen ones get no gradient
-    opt = torch.optim.AdamW(params, lr=lr, weight_decay=0.0)
+    if offload_opt is None:
+        offload_opt = os.environ.get("PANTO_OFFLOAD_OPT", "0") == "1"
+    if offload_opt and "PANTO_ANCHOR_CHUNK" not in os.environ:
+        global ANCHOR_CHUNK
+        ANCHOR_CHUNK = min(ANCHOR_CHUNK, 24)
+    opt = PinnedOffloadAdamW(params, lr=lr, weight_decay=0.0) if offload_opt else torch.optim.AdamW(params, lr=lr, weight_decay=0.0)
     total = len(batches) * epochs
     stage = None
     if unfreeze:

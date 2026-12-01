@@ -131,10 +131,27 @@ def neighbours(best, knobs):
     return out
 
 
+def rank_knobs_by_history(st, g):
+    """Order knob keys by past promotion / shortfall-reduction success so productive knobs are explored first."""
+    scores = {k: 0.0 for k in g["knobs"]}
+    best = st.get("best_config", {})
+    for h in st.get("history", []):
+        cfg = h.get("config") or {}
+        if h.get("stale"):
+            continue
+        sf_delta = (h.get("shortfall_old", 0.0) - h.get("shortfall_new", 0.0))
+        reward = (1.0 + max(0.0, sf_delta)) if h.get("promote") else -0.1
+        for k, v in cfg.items():
+            if k in scores and str(best.get(k, "")) != str(v):
+                scores[k] += reward
+    return {k: g["knobs"][k] for k in sorted(g["knobs"], key=lambda k: -scores[k])}
+
+
 def next_config(st, g):
-    """The first neighbour of the best configuration not tried since the best last changed, else the best itself."""
+    """The first neighbour of the best configuration not tried since the best last changed, ordered by knob history."""
     tried = [dict(sorted(c.items())) for c in st["tried"]]
-    for c in neighbours(st["best_config"], g["knobs"]):
+    ranked_knobs = rank_knobs_by_history(st, g)
+    for c in neighbours(st["best_config"], ranked_knobs):
         if dict(sorted(c.items())) not in tried:
             return c, "neighbour"
     return dict(st["best_config"]), "repeat"
@@ -326,14 +343,18 @@ def step_decide(task):
         cyc = champion(task, g)
         cyc["base"] = nb
         cyc.setdefault("base_evals", {})[f"{nb}|{','.join(sorted(sets_of(g)))}|0"] = new
+        st["base_evals"] = cyc["base_evals"]
         cyc.setdefault("goal_promotions", []).append({"round": n, "base": nb, "time": now()})
         write_json(S.paths(task)[1], cyc)
+        S.prune_old_bases(os.path.join(task.spec.path("cache"), g["cycle"]), nb, keep_last=2)
         st["best_config"] = dict(meta["config"])
         st["tried"] = []
         out["base_out"] = nb
-    else:
+    elif not out.get("stale"):
         st["tried"].append(dict(meta["config"]))
         out["base_out"] = cyc["base"]
+    else:
+        out["base_out"] = cyc["base"]   # stale round: do not mark config as tried on the new champion
     best = new if out["promote"] else old
     st["done"] = shortfall(best, g["_targets"]) == 0
     st["history"].append({k: out.get(k) for k in ("round", "config", "kind", "promote", "worst", "shortfall_old",
