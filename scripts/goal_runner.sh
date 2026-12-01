@@ -25,11 +25,12 @@ d = os.path.join(sys.argv[1], t.get("data", "data"))
 files = list((t.get("sealed_sets") or {}).values())
 if sys.argv[2] == "tests":
     files += list(t["test_sets"].values())
-print(" ".join(f"-p InaccessiblePaths={os.path.join(d, f)}" for f in files))
+for f in files:                      # one unit option per line, quoted: the project path holds a space
+    print(f'--property=InaccessiblePaths="{os.path.join(d, f)}"')
 PY
 }
-B_TRAIN=$(blocks tests)
-B_OTHER=$(blocks sealed)
+mapfile -t B_TRAIN < <(blocks tests)
+mapfile -t B_OTHER < <(blocks sealed)
 fails=0
 last=""
 say "goal runner start, task $TASK"
@@ -44,14 +45,14 @@ while true; do
   case "$s" in
     done) say "goal reached and checked, runner ends"; exit 0 ;;
     wait) sleep 600; continue ;;
-    train) extra="$B_TRAIN" ;;
-    final) extra="" ;;
-    *) extra="$B_OTHER" ;;
+    train) extra=("${B_TRAIN[@]}") ;;
+    final) extra=() ;;
+    *) extra=("${B_OTHER[@]}") ;;
   esac
   say "round $n $s"
   # shellcheck disable=SC2086
   systemd-run --user --wait --pipe -q --unit "laertes-goal-step-$s-$(date +%s)" -p ManagedOOMPreference=avoid \
-    -p TimeoutStopSec=900 --setenv=PANTO_STOP_FILE="$NIGHT" --working-directory="$ENG" $extra \
+    -p TimeoutStopSec=900 --setenv=PANTO_STOP_FILE="$NIGHT" --working-directory="$ENG" "${extra[@]}" \
     bash -c 'exec 9>"$0"; flock 9; exec "$@"' "$LOCK" "$PY" -m panto.cli goal "$TASK" --step "$s"
   rc=$?
   if [ $rc -eq 0 ] || [ $rc -eq 75 ]; then

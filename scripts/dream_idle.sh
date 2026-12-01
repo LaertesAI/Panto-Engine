@@ -77,21 +77,21 @@ stop)
 loop)
   # shellcheck disable=SC1090
   source "$CONF"
-  BLOCK=$("$PY" - "$TASK" <<'PY'
+  # One unit option per line, the path in quotes: the project path holds a space (night 1 failed on it, 01.12.2026).
+  blocks() {
+    "$PY" - "$TASK" "$1" <<'PY'
 import json, os, sys
 t = json.load(open(os.path.join(sys.argv[1], "task.json")))
 d = os.path.join(sys.argv[1], t.get("data", "data"))
-files = list(t["test_sets"].values()) + list((t.get("sealed_sets") or {}).values())
-print(" ".join(f"-p InaccessiblePaths={os.path.join(d, f)}" for f in files))
+files = list((t.get("sealed_sets") or {}).values())
+if sys.argv[2] == "tests":
+    files += list(t["test_sets"].values())
+for f in files:
+    print(f'--property=InaccessiblePaths="{os.path.join(d, f)}"')
 PY
-)
-  SEALED=$("$PY" - "$TASK" <<'PY'
-import json, os, sys
-t = json.load(open(os.path.join(sys.argv[1], "task.json")))
-d = os.path.join(sys.argv[1], t.get("data", "data"))
-print(" ".join(f"-p InaccessiblePaths={os.path.join(d, f)}" for f in (t.get("sealed_sets") or {}).values()))
-PY
-)
+  }
+  mapfile -t BLOCK < <(blocks tests)
+  mapfile -t SEALED < <(blocks sealed)
   STATE="$TASK/runs/$TAG/state.json"
   say "dreams start, cycle $TAG"
   while [ ! -e "$STOP" ] && [ ! -e "$STATE" ]; do
@@ -101,14 +101,14 @@ PY
   while [ ! -e "$STOP" ]; do
     read -r n s < <("$PY" -m panto.cli sleep "$TASK" --tag "$TAG" --step pending | grep -E '^[0-9]+ [a-z]+$')
     [ "$n" -gt "$UNTIL" ] && { say "night $n is past $UNTIL, cycle done"; break; }
-    extra="$SEALED"
-    [ "$s" = train ] && extra="$BLOCK"
+    extra=("${SEALED[@]}")
+    [ "$s" = train ] && extra=("${BLOCK[@]}")
     say "night $n $s"
     # The python process holds the lock through fd 9 and is the main process of the unit, so a pause can signal it
     # alone (--kill-whom=main) and it saves before it exits.
     # shellcheck disable=SC2086
     systemd-run --user --wait --pipe -q --unit "panto-dream-step-$s-$(date +%s)" -p ManagedOOMPreference=avoid \
-      -p TimeoutStopSec=900 --setenv=PANTO_STOP_FILE="$STOP" --working-directory="$ENG" $extra \
+      -p TimeoutStopSec=900 --setenv=PANTO_STOP_FILE="$STOP" --working-directory="$ENG" "${extra[@]}" \
       bash -c 'exec 9>"$0"; flock 9; exec "$@"' "$LOCK" "$PY" -m panto.cli sleep "$TASK" --tag "$TAG" --step "$s" \
       --night "$n" $OPTS
     rc=$?
