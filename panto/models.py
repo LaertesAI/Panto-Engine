@@ -32,6 +32,11 @@ def end_text(tok):
     return "<|im_end|>" if "<|im_end|>" in tok.get_vocab() else tok.eos_token
 
 
+def is_model_dir(path):
+    """True for a plain model folder (config.json, no adapter_config.json)."""
+    return os.path.isfile(os.path.join(path, "config.json")) and not os.path.isfile(os.path.join(path, "adapter_config.json"))
+
+
 def scale_lora(m, scale):
     """PANTO_LORA_SCALE: the LoRA update times scale, before merging. 0 is the base model, 1 the trained adapter."""
     if scale == 1.0:
@@ -47,12 +52,16 @@ def load_student(model_id, adapter=None, dev=None, merge=True):
     from transformers import AutoModelForCausalLM
     dev = dev or device()
     dtype = torch.bfloat16 if dev == "cuda" else torch.float32
+    if adapter and is_model_dir(adapter):                 # a merged model folder (panto edit): no adapter to apply
+        model_id, adapter = adapter, None
     if os.environ.get("PANTO_STUDENT_4BIT") == "1" and dev == "cuda" and not adapter:
         # Reference runs only: a larger base model in 4 bit NF4, measured on the same test sets without an adapter.
         return load_teacher(model_id, four_bit=True)
     m = AutoModelForCausalLM.from_pretrained(model_id, dtype=dtype, attn_implementation="sdpa").to(dev).eval()
     if adapter:
         from peft import PeftModel
+        from .liveedit import apply_base_edits
+        apply_base_edits(m, adapter)                      # base weights changed by live edits during training
         m = PeftModel.from_pretrained(m, adapter)
         scale_lora(m, float(os.environ.get("PANTO_LORA_SCALE", "1")))
         if merge:
