@@ -14,6 +14,7 @@
   panto goal TASK [--step S]              day rounds toward goal.json: status, pending, next (one step), or a step
   panto probe TASK --run ID "request"     one request with its timing
   panto export TASK --run ID --out DIR    the student with merged adapter as a plain model folder
+  panto rankprune TASK --run ID           per-module rank pruning of the adapter to --energy (run id <ID>-rp90)
   panto runs TASK                         table of all runs
   panto selftest                          the unit tests of the engine
 The run id "base" means the student without adapter.
@@ -161,6 +162,25 @@ def cmd_weightmap(t, a):
     for h in s["hotspots"][:5]:
         print(f"  {h['module']:<18} {100 * h['share']:5.1f} %  erank {h['erank']}  top1 {h['top1']}", flush=True)
     print(f"suggest --layers {s['suggest']['layers']} ({100 * s['suggest']['layers_cover']:.0f} % of the change)", flush=True)
+
+
+def cmd_rankprune(t, a):
+    from . import rankprune
+    rd = _run_dir(t, a.run)
+    src = _adapter(t, a.run)
+    if src is None:
+        sys.exit("the base run has no adapter to prune")
+    out = os.path.expanduser(a.out) if a.out else os.path.join(
+        _cache(t, f"{a.run}-rp{round(100 * a.energy)}"), "adapter")
+    wm = os.path.join(rd, "weightmap_summary.json")
+    wm = wm if os.path.exists(wm) and not a.no_map else None
+    s = rankprune.prune_adapter(src, out, energy=a.energy, min_rank=a.min_rank, weightmap_summary=wm,
+                                protect_energy=a.protect_energy)
+    s["weightmap_summary"] = wm
+    write_json(os.path.join(rd, "rankprune.json"), s)
+    print(f"{s['modules']} modules: rank {s['old_rank']} -> mean {s['mean_rank']}, "
+          f"{s['file_bytes_before'] / 1e6:.2f} MB -> {s['file_bytes_after'] / 1e6:.2f} MB, "
+          f"max rel. error {s['max_error']:.4f}, {s['protected']} protected -> {out}", flush=True)
 
 
 def cmd_sleep(t, a):
@@ -435,6 +455,13 @@ def main(argv=None):
     p.add_argument("--out", required=True)
     add("runs")
     add("weightmap", run)
+    p = add("rankprune", run)
+    p.add_argument("--energy", type=float, default=0.9, help="share of sum(sv^2) each module keeps")
+    p.add_argument("--min-rank", type=int, default=1)
+    p.add_argument("--protect-energy", type=float, default=0.99,
+                   help="energy kept by weight-map hotspots and guard-overlap modules")
+    p.add_argument("--no-map", action="store_true", help="ignore weightmap_summary.json of the run")
+    p.add_argument("--out", default="", help="adapter folder, default cache/<run>-rp<energy>/adapter")
     sub.add_parser("selftest")
     a = ap.parse_args(argv)
     if a.cmd == "selftest":
