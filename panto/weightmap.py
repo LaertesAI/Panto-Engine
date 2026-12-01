@@ -249,16 +249,30 @@ class WeightMapper:
         os.makedirs(run_dir, exist_ok=True)
         dev = next(iter(self.mods.values()))[0].device
         self.gsum = {k: torch.zeros((), device=dev) for k in self.mods}
+        self.src_gsum = {}
         self.prev_u = {}
         self.guard = guard_bases(guard_dir, device=dev) if guard_dir else {}
         self.last_step = None
 
-    def after_backward(self):
-        """Adds the squared gradient norm of A and B per module. Call after backward, before zero_grad."""
+    def after_backward(self, sources=None):
+        """Adds the squared gradient norm of A and B per module. Call after backward, before zero_grad.
+        sources: optional {source_name: share_in_batch} to attribute gradient energy by data source."""
+        import torch
         for k, (A, B, _) in self.mods.items():
+            g2 = None
             for p in (A, B):
                 if p.grad is not None:
-                    self.gsum[k] += p.grad.detach().float().pow(2).sum()
+                    v = p.grad.detach().float().pow(2).sum()
+                    g2 = v if g2 is None else (g2 + v)
+            if g2 is not None:
+                self.gsum[k] += g2
+                if sources:
+                    for src, w in sources.items():
+                        if w > 0:
+                            d = self.src_gsum.setdefault(src, {})
+                            if k not in d:
+                                d[k] = torch.zeros((), device=g2.device)
+                            d[k] += g2 * float(w)
 
     def due(self, step):
         return step % self.every == 0
@@ -285,9 +299,16 @@ class WeightMapper:
                     row["guard"] = round(float(proj.pow(2).sum()) / tot, 4) if tot > 0 else 0.0
                 rows[k] = row
                 self.gsum[k].zero_()
+        src_totals = {}
+        for src, d in self.src_gsum.items():
+            src_totals[src] = round(float(sum(v.item() for v in d.values())) ** 0.5, 6)
+            for v in d.values():
+                v.zero_()
         if hasattr(loss, "detach"):
             loss = loss.detach()
         line = dict(step=int(step), loss=None if loss is None else round(float(loss), 5), modules=rows)
+        if src_totals:
+            line["source_grad"] = src_totals
         with open(self.path, "a", encoding="utf-8") as f:
             f.write(json.dumps(line) + "\n")
         self.last_step = step

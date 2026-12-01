@@ -222,7 +222,8 @@ def run(task, run_dir, out_dir, mode="mix", think=True, epochs=1, lr=3e-4, seed=
         a = tok((tgt or task.target(r, think)) + eot, add_special_tokens=False).input_ids
         anc = r["_anchor"] if "_anchor" in r else (not srcs or r.get("source") in srcs)
         e = {"ids": p + a, "p0": len(p), "m": len(a), "ce": mode != "soft" and r.get("_ce", True),
-             "anchor": anchor > 0 and bool(anc)}
+             "anchor": anchor > 0 and bool(anc),
+             "source": "dream" if r.get("_ce") is False else (r.get("source") or "real")}
         if not e["ce"] and not e["anchor"]:
             continue                                      # a dream without anchor carries no loss
         if decision_weight != 1.0 and e["ce"]:
@@ -321,7 +322,12 @@ def run(task, run_dir, out_dir, mode="mix", think=True, epochs=1, lr=3e-4, seed=
                     loss, n_ce, n_kl = batch_loss(pm, batch, dev, weight if mode != "gold" else 0.0, anchor)
                 loss.backward()
                 if mapper:
-                    mapper.after_backward()
+                    sc = {}
+                    for e in batch:
+                        s = e.get("source", "real")
+                        sc[s] = sc.get(s, 0) + 1
+                    n_b = max(1, len(batch))
+                    mapper.after_backward({k: v / n_b for k, v in sc.items()})
                 torch.nn.utils.clip_grad_norm_([p for p in params if p.grad is not None], 1.0)
                 opt.step()
                 sched.step()
