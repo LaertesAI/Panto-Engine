@@ -10,6 +10,9 @@
   panto compare TASK RUN_A RUN_B --set S  exact McNemar test per subset
   panto critique TASK --run ID --set S    error report for the next round
   panto loop TASK --run ID                teach, train, eval with and without guard, bench, critique
+  panto sleep TASK [--step S]             one night of the sleep cycle: prepare (dreams, sampled practice, bank),
+                                          train (LoRA on the night base), morning (gate, merge into the next base)
+  panto goal TASK [--step S]              day rounds toward goal.json: status, pending, next (one step), or a step
   panto probe TASK --run ID "request"     one request with its timing
   panto export TASK --run ID --out DIR    the student with merged adapter as a plain model folder
   panto scan TASK --run ID [--samples 100]  SNR, effective rank, gradients, super weights (reads, changes nothing)
@@ -151,6 +154,15 @@ def cmd_teach(t, a):
               batch_size=a.batch_size, token_budget=a.token_budget)
 
 
+def parse_layers(text):
+    """'18-27' or '3,5,9-11' -> sorted list of layer indices, None when empty."""
+    out = set()
+    for part in filter(None, text.replace(" ", "").split(",")):
+        a, _, b = part.partition("-")
+        out.update(range(int(a), int(b or a) + 1))
+    return sorted(out) or None
+
+
 def cmd_train(t, a):
     from . import train
     rd = _run_dir(t, a.run)
@@ -166,7 +178,64 @@ def cmd_train(t, a):
               data_file=os.path.join(t.spec.path("data"), a.data) if a.data else None,
               exclude_ids=_exclude(t, a),
               auto=dict(every=a.auto_edit, plan=a.auto_plan, k=a.auto_k, n_rows=a.auto_rows, seed=a.seed)
-              if a.auto_edit else None)
+              if a.auto_edit else None,
+              layers=parse_layers(a.layers), unfreeze=a.unfreeze, decision_weight=a.decision_weight)
+
+
+def cmd_sleep(t, a):
+    from . import sleep
+    from . import pause
+    sleep.TAG = a.tag
+    pause.install()
+    if a.step == "init":
+        return sleep.init(t, a.base or t.spec["student"])
+    st = sleep.load_state(t)
+    if a.step == "status":
+        print({k: st[k] for k in ("night", "base")})
+        for h in st["history"]:
+            print(h)
+        return
+    n = a.night or st["night"] + 1
+    adapter = os.path.join(t.spec.path("cache"), f"{a.tag}-n{n}", "adapter")
+    if a.step == "pending":
+        print(n, sleep.pending(t, n, adapter))
+        return
+    os.makedirs(os.path.dirname(adapter), exist_ok=True)
+    think = a.think is not False
+    steps = ["prepare", "train", "morning"] if a.step == "all" else [a.step]
+    _gpu()
+    for s in steps:
+        print(f"== sleep night {n} {s} on {st['base'] if s != 'morning' else sleep.load_state(t)['base']}", flush=True)
+        if s == "prepare":
+            sleep.prepare(t, n, practice_file=a.practice or None, replay_file=a.replay or None, k=a.k,
+                          temperature=a.temperature, real_frac=a.real_frac, dream_frac=a.dream_frac,
+                          practice_limit=a.limit, replay_limit=a.replay_limit, think=think, batch_size=a.batch_size,
+                          token_budget=a.token_budget, seed=a.seed)
+        elif s == "train":
+            sleep.train(t, n, adapter, anchor=a.anchor, anchor_all=a.anchor_all, lr=a.lr, rank=a.rank,
+                        batch_size=a.train_batch, token_budget=a.train_budget, seed=a.seed, think=think, probe=a.probe)
+        else:
+            sleep.morning(t, n, adapter, sets=[x for x in a.sets.split(",") if x] or None, max_drop=a.max_drop,
+                          min_gain=a.min_gain, think=think, batch_size=a.batch_size, token_budget=a.token_budget,
+                          limit=a.eval_limit)
+
+
+def cmd_goal(t, a):
+    from . import goal, pause
+    pause.install()
+    if a.step == "status":
+        return goal.status(t)
+    n, step = goal.pending(t)
+    if a.step == "pending":
+        print(n, step)
+        return
+    step = step if a.step == "next" else a.step
+    if step in ("done", "wait"):
+        print("goal reached and checked on the sealed set" if step == "done" else "the sleep cycle is not started yet")
+        return
+    if step != "plan":
+        _gpu()
+    goal.run_step(t, step, batch_size=a.batch_size, token_budget=a.token_budget, seed=a.seed)
 
 
 def cmd_eval(t, a):
@@ -175,7 +244,8 @@ def cmd_eval(t, a):
     _gpu()
     sets = a.sets.split(",") if a.sets else None
     evaluate(t, rd, _adapter(t, a.run), think=_think(t, a.run, a), guard=a.guard, sets=sets, limit=a.limit,
-             batch_size=a.batch_size, token_budget=a.token_budget)
+             batch_size=a.batch_size, token_budget=a.token_budget, unseal=a.unseal or None, force=a.force,
+             why="panto eval --unseal by hand" if a.unseal else "")
 
 
 def cmd_bench(t, a):
@@ -370,7 +440,12 @@ def main(argv=None):
                                           help="every N steps: find the weights behind wrong decisions and edit them"),
                            p.add_argument("--auto-plan", default="rows", choices=["rows", "rome", "steer"]),
                            p.add_argument("--auto-k", type=int, default=32, help="neurons per auto edit"),
-                           p.add_argument("--auto-rows", type=int, default=64, help="check rows and control rows"))
+                           p.add_argument("--auto-rows", type=int, default=64, help="check rows and control rows"),
+                           p.add_argument("--layers", default="", help="LoRA only on these layers, e.g. 18-27 or 3,5,9"),
+                           p.add_argument("--unfreeze", type=int, default=0,
+                                          help="gradual unfreezing: top K layers learn first, K more per stage"),
+                           p.add_argument("--decision-weight", type=float, default=1.0,
+                                          help="weight of the cross entropy on the '- tool:' line"))
     p = add("data")
     p.add_argument("--split", choices=["test", "train", "dev"], required=True)
     p.add_argument("--n", type=int, default=400)
@@ -389,9 +464,43 @@ def main(argv=None):
     p = add("train", run, think, limit, trainargs)
     p.add_argument("--soft-from", default=None)
     p.add_argument("--probe", type=int, default=0)
+    p = add("sleep", think, limit)
+    p.add_argument("--step", default="all", choices=["init", "prepare", "train", "morning", "all", "status", "pending"])
+    p.add_argument("--tag", default="sleep", help="name of the cycle, one per seed")
+    p.add_argument("--base", default="", help="init: model folder the cycle starts from")
+    p.add_argument("--night", type=int, default=0, help="night number, default: last finished night + 1")
+    p.add_argument("--practice", default="", help="jsonl in data/ with the practice rows (new tools), train_file if empty")
+    p.add_argument("--replay", default="", help="jsonl in data/ with the replay rows (old tools), train_file if empty")
+    p.add_argument("--k", type=int, default=4, help="sampled answers per practice row")
+    p.add_argument("--temperature", type=float, default=0.8)
+    p.add_argument("--real-frac", type=float, default=0.3, help="share of real gold rows among the non dream rows")
+    p.add_argument("--dream-frac", type=float, default=0.25, help="share of dreams among all training rows")
+    p.add_argument("--replay-limit", type=int, default=0)
+    p.add_argument("--anchor", type=float, default=0.3)
+    p.add_argument("--anchor-all", action="store_true", help="anchor on every row, not only on the dreams")
+    p.add_argument("--lr", type=float, default=2e-4)
+    p.add_argument("--rank", type=int, default=16)
+    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--probe", type=int, default=0)
+    p.add_argument("--sets", default="", help="gate sets, all test sets if empty")
+    p.add_argument("--max-drop", type=float, default=1.0, help="largest allowed fall of one gate set in points")
+    p.add_argument("--min-gain", type=float, default=0.0, help="smallest mean change over the gate sets in points")
+    p.add_argument("--eval-limit", type=int, default=0)
+    p.add_argument("--batch-size", type=int, default=6)
+    p.add_argument("--token-budget", type=int, default=4000)
+    p.add_argument("--train-batch", type=int, default=8)
+    p.add_argument("--train-budget", type=int, default=4500)
+    p = add("goal")
+    p.add_argument("--step", default="status",
+                   choices=["status", "pending", "next", "reference", "base_eval", "plan", "train", "eval", "decide", "final"])
+    p.add_argument("--batch-size", type=int, default=6)
+    p.add_argument("--token-budget", type=int, default=4000)
+    p.add_argument("--seed", type=int, default=0)
     p = add("eval", run, think, limit)
     p.add_argument("--guard", action="store_true")
     p.add_argument("--sets", default="")
+    p.add_argument("--unseal", default="", help="read this sealed set once (logged, at most sealed_max_uses times)")
+    p.add_argument("--force", action="store_true", help="--unseal past sealed_max_uses")
     p.add_argument("--batch-size", type=int, default=16)
     p.add_argument("--token-budget", type=int, default=16000, help="Qwen3-0.6B needs about 4000 on 2.4 GB free")
     p = add("bench", run, think)
@@ -461,7 +570,7 @@ def main(argv=None):
     t = task_mod.load(a.task)
     t0 = time.time()
     globals()["cmd_" + a.cmd](t, a)
-    if a.cmd not in ("runs", "compare", "live"):
+    if a.cmd not in ("runs", "compare", "live") and getattr(a, "step", "") not in ("status", "pending"):
         print(f"done in {time.time() - t0:.0f} s", flush=True)
 
 

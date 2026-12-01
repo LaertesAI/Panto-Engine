@@ -168,6 +168,26 @@ panto loop ../models/nostos/v2 --run think-mix --mode mix
 panto runs ../models/nostos/v2
 ```
 
+## Sleep cycle
+
+`panto sleep TASK --tag NAME` runs one night in three steps (Papers 79 and 80 of LaertesAI/research):
+
+- `prepare`: the night base writes dreams on replay rows and samples k answers per practice row. The task scorer checks each answer, and passes go into a bank that only grows.
+- `train`: LoRA on the night base. Dream rows train through the KL anchor alone, which pulls toward the last released model.
+- `morning`: gate on the frozen test sets. A released adapter is merged into the next night base.
+
+Idle mode: `scripts/dream_idle.sh start|stop` lets the cycle run while the PC is on and nobody uses it. hypridle calls `start` after 20 minutes without input and `stop` on the next input. Each step then finishes its batch, saves (generation per batch, training with LoRA and optimizer state, morning per test set) and exits with code 75. The next idle period continues at the same place. Settings live in `~/.config/laertes/dream.env`; without that file nothing starts.
+
+`scripts/night.sh TASK NIGHTS [options]` runs each step in its own systemd user unit behind the GPU lock. The train unit has `InaccessiblePaths` on every test set file, so it cannot read them.
+
+## Goal mode
+
+`panto goal TASK` works toward the target scores in `goal.json` without a human. Each day round trains LoRA on the champion, the current base of the sleep cycle, with one configuration on the next slice of the data. The round is then scored on the target and guard sets. A round that lowers the shortfall without letting any set fall more than 1 point is merged into a new champion, which the nights share. The next configuration changes one knob of the best configuration so far. When the shortfall reaches 0, the sealed set is read once, and the rounds stop.
+
+`scripts/goal_runner.sh` (service `laertes-goal`) runs the steps in the day. It waits during the night window, while rounds started by hand run, and while day dreams run. `panto goal TASK --step status` prints the report and writes `runs/goal/status.md`.
+
+Sealed sets (`task.json` "sealed_sets") can be read only through `panto eval --unseal NAME`. Every read is logged, and after `sealed_max_uses` reads (default 3) the command needs `--force`. Loops get InaccessiblePaths on them.
+
 ## Models and hardware, in order
 
 | Step | Student | Machine |

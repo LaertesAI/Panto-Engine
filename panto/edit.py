@@ -183,7 +183,7 @@ def run(task, task_arg, run_dir, parent, scan_dir, plan, new_dir, new_run, adapt
         tf = ptr.get("targets_file")
         meta = train.run(task, new_dir, os.path.join(cache_dir, "adapter"), mode=ptr["mode"], think=think,
                          epochs=ptr["epochs"], lr=ptr["lr"], seed=ptr["seed"], weight=ptr["kl_weight"] or 0.5,
-                         rank=ptr["rank"], soft_path=soft, data_file=data_file, layers=layers_s,
+                         rank=ptr["rank"], soft_path=soft, data_file=data_file, modules=layers_s,
                          batch_size=train_batch_size, token_budget=train_token_budget,
                          anchor=ptr.get("anchor") or 0.0, anchor_sources=ptr.get("anchor_sources") or None,
                          targets_file=os.path.join(spec.path("data"), tf) if tf else None,
