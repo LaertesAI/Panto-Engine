@@ -125,8 +125,6 @@ def select_replay(replay, practice_ids, bank, n, seed):
     """Forgetting-aware replay selection: prefer rows outside practice_ids and under-represented in bank."""
     rng = random.Random(seed)
     pool = [r for r in replay if r["id"] not in practice_ids] or list(replay)
-    if len(pool) <= n:
-        return list(pool)
     bank_ids = {b["id"] for b in bank}
     # Rows not yet mastered in bank get priority 0, mastered rows priority 1; shuffle within each tier.
     cold = [r for r in pool if r["id"] not in bank_ids]
