@@ -155,6 +155,7 @@ def cmd_train(t, a):
               map_every=a.map_every, map_guard=a.map_guard or None, early_stop=a.early_stop,
               stability_lr=a.stability_lr, guard_project=a.guard_project or None,
               guard_k=a.guard_k, guard_strength=a.guard_strength, guard_side=a.guard_side,
+              guard_act=a.guard_act or None,
               loop_band=a.loop_band or None, loop_steps=a.loop_steps, loop_lora_rank=a.loop_lora_rank)
 
 
@@ -396,6 +397,8 @@ def main(argv=None):
                                           help="1 removes the guard component fully, 0 = off (PANTO_GUARD_STRENGTH)"),
                            p.add_argument("--guard-side", default=None, choices=["left", "right", "both"],
                                           help="guarded subspace side: left (output), right (input), or both (PANTO_GUARD_SIDE)"),
+                           p.add_argument("--guard-act", default="",
+                                          help="activation bases .pt file from collect_activation_bases (PANTO_GUARD_ACT)"),
                            p.add_argument("--loop-band", default="",
                                           help="wrap decoder layers START-END in a zero-init LoopedBand, e.g. 12-15"),
                            p.add_argument("--loop-steps", type=int, default=2,

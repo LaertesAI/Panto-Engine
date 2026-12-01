@@ -211,7 +211,7 @@ def run(task, run_dir, out_dir, mode="mix", think=True, epochs=1, lr=3e-4, seed=
         anchor_sources=None, targets_file=None, rows=None, layers=None, unfreeze=0, decision_weight=1.0,
         ckpt_dir=None, ckpt_every_s=900, offload_opt=None, map_every=None, map_guard=None, early_stop=False,
         stability_lr=False, guard_project=None, guard_k=None, guard_strength=None, guard_side=None,
-        loop_band=None, loop_steps=2, loop_lora_rank=0):
+        guard_act=None, loop_band=None, loop_steps=2, loop_lora_rank=0):
     from peft import LoraConfig, get_peft_model
     spec = task.spec
     t0 = time.time()
@@ -331,19 +331,22 @@ def run(task, run_dir, out_dir, mode="mix", think=True, epochs=1, lr=3e-4, seed=
         print(f"resumed at step {step}/{total} from {ck}", flush=True)
     early_stopped_at = None
     guard_project = guard_project or os.environ.get("PANTO_GUARD_PROJECT") or None
+    guard_act = guard_act or os.environ.get("PANTO_GUARD_ACT") or None
     guard_k = int(guard_k if guard_k is not None else os.environ.get("PANTO_GUARD_K", "4") or 4)
     guard_strength = float(guard_strength if guard_strength is not None
                            else os.environ.get("PANTO_GUARD_STRENGTH", "1.0") or 1.0)
-    guard_side = guard_side or os.environ.get("PANTO_GUARD_SIDE", "left") or "left"
+    guard_side = guard_side or os.environ.get("PANTO_GUARD_SIDE") or ("right" if guard_act and not guard_project else "left")
     gproj = None
-    if guard_project and guard_strength > 0:
-        from .guardproj import GuardProjector, same_dir
-        gproj = GuardProjector(pm, guard_dir=guard_project, k=guard_k, strength=guard_strength,
-                               project_weights=True, opt=opt, side=guard_side)
-        if mapper and same_dir(map_guard, guard_project):
+    if (guard_project or guard_act) and guard_strength > 0:
+        from .guardproj import GuardProjector, load_activation_bases, same_dir
+        act_bases = load_activation_bases(guard_act, device="cpu") if guard_act else None
+        gproj = GuardProjector(pm, guard_dir=guard_project, right_bases=act_bases, k=guard_k,
+                               strength=guard_strength, project_weights=True, opt=opt, side=guard_side)
+        if mapper and guard_project and same_dir(map_guard, guard_project):
             mapper.guard = gproj.bases
-        print(f"guard projection: {len(gproj.mods)} LoRA modules kept out of the top {guard_k} output directions of "
-              f"{guard_project} at strength {guard_strength} ({len(gproj.skipped)} without a guard)", flush=True)
+        src_lbl = guard_act or guard_project
+        print(f"guard projection ({guard_side}): {len(gproj.mods)} LoRA modules, k={guard_k}, strength={guard_strength} "
+              f"from {src_lbl} ({len(gproj.skipped)} skipped)", flush=True)
     done, k, last_save = step, 0, time.time()
     seg_start = last_save
     torch.cuda.reset_peak_memory_stats()
@@ -428,7 +431,8 @@ def run(task, run_dir, out_dir, mode="mix", think=True, epochs=1, lr=3e-4, seed=
                 early_stop_reason=stopper.reason if stopper else None, stability_lr=stability_lr,
                 stability_lr_last=stab.summary() if stab else None, map_every=map_every or 0)
     if gproj:
-        meta["guard_project"] = dict(gproj.describe(), guard_dir=os.path.basename(os.path.normpath(guard_project)),
+        src_p = guard_act or guard_project
+        meta["guard_project"] = dict(gproj.describe(), guard_dir=os.path.basename(os.path.normpath(src_p)) if src_p else None,
                                      overlap_max=round(max(gproj.overlap().values(), default=0.0), 6))
     if probe:
         meta["probe"] = True

@@ -289,6 +289,33 @@ class TestGuardProjTraining(unittest.TestCase):
             D = m["B"].detach().float() @ m["A"].detach().float()
             self.assertLess(float((D @ m["Vg"]).norm()) / max(1e-8, float(D.norm())), 1e-4)
 
+    def test_activation_bases_save_load_mask_and_overlap(self):
+        from panto.guardproj import (
+            GuardProjector,
+            collect_activation_bases,
+            load_activation_bases,
+            save_activation_bases,
+            subspace_overlap,
+        )
+        torch.manual_seed(11)
+        m = _Toy(r=4)
+        xa = torch.randn(32, 16)
+        xb = torch.randn(32, 16)
+        ba = collect_activation_bases(m, lambda mod: mod(xa), k=4)
+        bb = collect_activation_bases(m, lambda mod: mod(xb), k=4)
+        # token_mask_fn keeping only first half of batch
+        ba_mask = collect_activation_bases(m, lambda mod: mod(xa), k=4, token_mask_fn=lambda x: x[:16])
+        self.assertEqual(set(ba.keys()), set(ba_mask.keys()))
+        self.assertAlmostEqual(subspace_overlap(ba, ba)["mean"], 1.0, places=3)
+        self.assertLess(subspace_overlap(ba, bb)["mean"], 0.99)
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "act_guard.pt")
+            save_activation_bases(ba, p)
+            loaded = load_activation_bases(p)
+            self.assertEqual(set(loaded.keys()), set(ba.keys()))
+            gp = GuardProjector(m, right_bases=loaded, k=4, strength=0.7, side="right")
+            self.assertEqual(gp.describe()["side"], "right")
+
 
 if __name__ == "__main__":
     unittest.main()

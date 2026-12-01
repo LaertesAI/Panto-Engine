@@ -79,10 +79,9 @@ def guard_uv_bases(guard_dir, k=GUARD_K, device="cpu"):
     return out_u, out_v
 
 
-def collect_activation_bases(model, forward_fn, k=8, adapter="default"):
+def collect_activation_bases(model, forward_fn, k=8, adapter="default", token_mask_fn=None):
     """Paper 100: collect top-k right singular vectors of actual module inputs during forward_fn(model).
-    Projecting on activation right bases (side='right') reduced continual LoRA forgetting by 70.9 % (3.44x)
-    in 5-seed CPU tests, whereas weight-only left/right SVD bases reduced forgetting by under 7 %.
+    token_mask_fn: optional callable(x_tensor) -> 2D [N_selected, d] tensor to filter e.g. decision-token positions.
     """
     import torch
     acts = {}
@@ -97,8 +96,9 @@ def collect_activation_bases(model, forward_fn, k=8, adapter="default"):
 
         def _hook(mod, inp, out, key=key):
             x = inp[0].detach().float()
-            x = x.reshape(-1, x.shape[-1])
-            acts.setdefault(key, []).append(x.cpu())
+            x = token_mask_fn(x) if token_mask_fn is not None else x.reshape(-1, x.shape[-1])
+            if x.numel() > 0:
+                acts.setdefault(key, []).append(x.cpu())
 
         hooks.append(m.register_forward_hook(_hook))
     try:
@@ -113,6 +113,38 @@ def collect_activation_bases(model, forward_fn, k=8, adapter="default"):
         _, _, Vh = torch.linalg.svd(X, full_matrices=False)
         out[key] = Vh[:k].T.contiguous()
     return out
+
+
+def save_activation_bases(bases, path):
+    """Save {key: Vg [in, k]} activation bases to a .pt file (typically 2-8 MB)."""
+    import torch
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    torch.save({k: v.detach().cpu().float() for k, v in bases.items()}, path)
+    return path
+
+
+def load_activation_bases(path, device="cpu"):
+    import torch
+    sd = torch.load(path, map_location=device, weights_only=True)
+    return {k: v.float() for k, v in sd.items()}
+
+
+def subspace_overlap(bases_a, bases_b):
+    """Diagnostic: mean normalized overlap (1/min(ka,kb)) * ||Va^T Vb||_F^2 across shared modules.
+    < 0.3 means tasks separate cleanly (low trade-off); > 0.8 means projection will restrict new learning.
+    """
+    import torch
+    per_mod = {}
+    for k in bases_a:
+        if k not in bases_b:
+            continue
+        va, vb = _orthonormal(bases_a[k]), _orthonormal(bases_b[k])
+        if va.shape[0] != vb.shape[0] or va.shape[1] == 0 or vb.shape[1] == 0:
+            continue
+        denom = float(min(va.shape[1], vb.shape[1]))
+        per_mod[k] = round(float((va.T @ vb).pow(2).sum()) / denom, 4)
+    mean = round(sum(per_mod.values()) / len(per_mod), 4) if per_mod else 0.0
+    return dict(mean=mean, modules=len(per_mod), per_module=per_mod)
 
 
 def _orthonormal(U, tol=1e-6):

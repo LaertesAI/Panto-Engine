@@ -287,7 +287,8 @@ def night_base(task, night):
 def train(task, night, out_dir, anchor=0.3, anchor_all=False, lr=2e-4, rank=16, batch_size=8, token_budget=4500,
           seed=0, think=True, probe=0):
     from . import train as T
-    rows = read_jsonl(os.path.join(night_dir(task, night), "train_rows.jsonl"))
+    nd = night_dir(task, night)
+    rows = read_jsonl(os.path.join(nd, "train_rows.jsonl"))
     if anchor <= 0 and any(r.get("_ce") is False for r in rows):
         raise SystemExit("dreams train through the anchor alone: set --anchor above 0")
     if anchor_all:
@@ -296,8 +297,11 @@ def train(task, night, out_dir, anchor=0.3, anchor_all=False, lr=2e-4, rank=16, 
     task.spec["student"] = night_base(task, night)
     run_dir = os.path.join(task.spec.path("runs"), f"{TAG}-n{night}")
     os.makedirs(run_dir, exist_ok=True)
+    act_p = os.path.join(nd, "act_guard.pt")
+    guard_act = act_p if os.path.exists(act_p) else None
     meta = T.run(task, run_dir, out_dir, mode="gold", think=think, lr=lr, seed=seed, rank=rank, batch_size=batch_size,
-                 token_budget=token_budget, anchor=anchor, rows=rows, probe=probe, ckpt_dir=run_dir)
+                 token_budget=token_budget, anchor=anchor, rows=rows, probe=probe, ckpt_dir=run_dir,
+                 guard_act=guard_act)
     _free()
     return meta
 
