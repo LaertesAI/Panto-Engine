@@ -18,6 +18,9 @@ ckpt_dir: save LoRA, optimizer, scheduler and step to ckpt_dir/ckpt.pt every ckp
 rows: a list of rows in place of a data file (panto sleep). A row may carry "_target" (its own target text), "_ce"
        (false: no cross entropy, the row trains through the anchor alone, a dream) and "_anchor" (true or false).
 The output layer runs in chunks of 192 positions, so the memory stays bounded on a 6 GB card.
+guard_project DIR (or PANTO_GUARD_PROJECT, with PANTO_GUARD_K / PANTO_GUARD_STRENGTH): every step keeps the LoRA change
+       out of the top guard_k output directions of the adapter in DIR (panto.guardproj), so a sleep cycle does not
+       overwrite what the released champion learned. With --map-guard DIR as well, the weight map reuses the same bases.
 """
 import math
 import os
@@ -200,7 +203,8 @@ def _save_ckpt(path, pm, opt, sched, step, tokens, log, seconds, sig):
 def run(task, run_dir, out_dir, mode="mix", think=True, epochs=1, lr=3e-4, seed=0, weight=0.5, rank=16,
         batch_size=12, token_budget=7000, soft_path=None, data_file=None, probe=0, limit=0, anchor=0.0,
         anchor_sources=None, targets_file=None, rows=None, layers=None, unfreeze=0, decision_weight=1.0,
-        ckpt_dir=None, ckpt_every_s=900, offload_opt=None, map_every=None, map_guard=None):
+        ckpt_dir=None, ckpt_every_s=900, offload_opt=None, map_every=None, map_guard=None, guard_project=None,
+        guard_k=None, guard_strength=None):
     from peft import LoraConfig, get_peft_model
     spec = task.spec
     t0 = time.time()
@@ -290,10 +294,25 @@ def run(task, run_dir, out_dir, mode="mix", think=True, epochs=1, lr=3e-4, seed=
     if map_every is None:
         map_every = int(os.environ.get("PANTO_MAP_EVERY", "0") or 0)
     map_guard = map_guard or os.environ.get("PANTO_MAP_GUARD") or None
+    guard_project = guard_project or os.environ.get("PANTO_GUARD_PROJECT") or None
+    guard_k = int(guard_k if guard_k is not None else os.environ.get("PANTO_GUARD_K", "4") or 4)
+    guard_strength = float(guard_strength if guard_strength is not None
+                           else os.environ.get("PANTO_GUARD_STRENGTH", "1.0") or 1.0)
+    gproj = None
+    if guard_project and guard_strength > 0:
+        from .guardproj import GuardProjector
+        # B starts at zero (or was projected all along before a pause): project_weights removes float residue and
+        # anchors the guard component at 0, so the weight map's guard metric stays near 0 for the whole run
+        gproj = GuardProjector(pm, guard_dir=guard_project, k=guard_k, strength=guard_strength,
+                               project_weights=True, opt=opt)
+        print(f"guard projection: {len(gproj.mods)} LoRA modules kept out of the top {guard_k} output directions of "
+              f"{guard_project} at strength {guard_strength} ({len(gproj.skipped)} without a guard)", flush=True)
     mapper = None
     if map_every and map_every > 0:
         from .weightmap import WeightMapper
-        mapper = WeightMapper(pm, run_dir, every=map_every, guard_dir=map_guard)
+        from .guardproj import same_dir
+        shared = gproj.bases if gproj and same_dir(map_guard, guard_project) else None
+        mapper = WeightMapper(pm, run_dir, every=map_every, guard_dir=map_guard, guard=shared)
         print(f"weight map: {len(mapper.mods)} LoRA modules every {map_every} steps -> {mapper.path}", flush=True)
     done, k, last_save = step, 0, time.time()
     seg_start = last_save
@@ -322,8 +341,12 @@ def run(task, run_dir, out_dir, mode="mix", think=True, epochs=1, lr=3e-4, seed=
                 loss.backward()
                 if mapper:
                     mapper.after_backward()
+                if gproj:
+                    gproj.apply()                         # gradients live on the (GPU) LoRA params in both paths
                 torch.nn.utils.clip_grad_norm_([p for p in params if p.grad is not None], 1.0)
                 opt.step()
+                if gproj:
+                    gproj.after_step(opt)                 # Adam rescales per entry; also fixes the CPU master copies
                 sched.step()
                 opt.zero_grad(set_to_none=True)
                 tokens += sum(len(e["ids"]) for e in batch)
@@ -356,6 +379,9 @@ def run(task, run_dir, out_dir, mode="mix", think=True, epochs=1, lr=3e-4, seed=
                 anchor_sources=sorted(srcs), anchored=sum(e["anchor"] for e in ex),
                 targets_file=os.path.basename(targets_file) if targets_file else None, replaced_targets=replaced,
                 layers=sorted(layers) if layers else None, unfreeze=unfreeze, decision_weight=decision_weight)
+    if gproj:
+        meta["guard_project"] = dict(gproj.describe(), guard_dir=os.path.basename(os.path.normpath(guard_project)),
+                                     overlap_max=round(max(gproj.overlap().values(), default=0.0), 6))
     if probe:
         meta["probe"] = True
         meta["est_epoch_s"] = round(sum(len(e["ids"]) for e in ex) / max(1, meta["tokens_per_s"]))

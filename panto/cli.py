@@ -151,7 +151,8 @@ def cmd_train(t, a):
               targets_file=os.path.join(t.spec.path("data"), a.targets) if a.targets else None,
               data_file=os.path.join(t.spec.path("data"), a.data) if a.data else None,
               layers=parse_layers(a.layers), unfreeze=a.unfreeze, decision_weight=a.decision_weight,
-              map_every=a.map_every, map_guard=a.map_guard or None)
+              map_every=a.map_every, map_guard=a.map_guard or None, guard_project=a.guard_project or None,
+              guard_k=a.guard_k, guard_strength=a.guard_strength)
 
 
 def cmd_weightmap(t, a):
@@ -358,7 +359,14 @@ def main(argv=None):
                            p.add_argument("--map-every", type=int, default=None,
                                           help="write a weight map line every N steps (PANTO_MAP_EVERY), 0 = off"),
                            p.add_argument("--map-guard", default="",
-                                          help="adapter folder whose top directions the weight map watches"))
+                                          help="adapter folder whose top directions the weight map watches"),
+                           p.add_argument("--guard-project", default="",
+                                          help="adapter folder whose top output directions training must not change "
+                                               "(PANTO_GUARD_PROJECT)"),
+                           p.add_argument("--guard-k", type=int, default=None,
+                                          help="guarded directions per module (PANTO_GUARD_K, default 4)"),
+                           p.add_argument("--guard-strength", type=float, default=None,
+                                          help="1 removes the guard component fully, 0 = off (PANTO_GUARD_STRENGTH)"))
     p = add("data")
     p.add_argument("--split", choices=["test", "train"], required=True)
     p.add_argument("--seed", type=int, default=1)
