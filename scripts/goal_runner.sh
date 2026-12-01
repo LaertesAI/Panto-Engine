@@ -13,6 +13,10 @@ C="$HOME/.cache/laertes"
 NIGHT="$C/night.mode"
 LOCK="$HOME/.cache/laertes-gpu.lock"
 mkdir -p "$C"
+cd "$ENG" || exit 1                  # python -m panto.cli needs the engine folder (the service starts in $HOME)
+mem_ok() {   # RAM available >= 6 GiB and swap used < 12 GiB (systemd-oomd killed the desktop at 31.6 of 33.5 GB, 01.12.)
+  awk '/MemAvailable/ {a = $2} /SwapTotal/ {t = $2} /SwapFree/ {f = $2} END {exit !(a >= 6 * 1048576 && t - f < 12 * 1048576)}' /proc/meminfo
+}
 say() { echo "$(date '+%F %T') $*"; }
 test -f "$CONF" || { say "no $CONF, nothing to do"; exit 0; }
 # shellcheck disable=SC1090
@@ -41,7 +45,10 @@ while true; do
     sleep 300
     continue
   fi
-  read -r n s < <("$PY" -m panto.cli goal "$TASK" --step pending | grep -E '^[0-9]+ [a-z_]+$')
+  mem_ok || { sleep 120; continue; }
+  n="" s=""
+  read -r n s < <("$PY" -m panto.cli goal "$TASK" --step pending 2>>"$C/goal.err" | grep -E '^[0-9]+ [a-z_]+$')
+  [ -n "$s" ] || { say "pending gave no step, see $C/goal.err"; sleep 600; continue; }
   case "$s" in
     done) say "goal reached and checked, runner ends"; exit 0 ;;
     wait) sleep 600; continue ;;
@@ -51,7 +58,8 @@ while true; do
   esac
   say "round $n $s"
   # shellcheck disable=SC2086
-  systemd-run --user --wait --pipe -q --unit "laertes-goal-step-$s-$(date +%s)" -p ManagedOOMPreference=avoid \
+  # MemoryMax: a step that grows past 12 GB dies alone; steps are resumable, the desktop is not.
+  systemd-run --user --wait --pipe -q --unit "laertes-goal-step-$s-$(date +%s)" -p MemoryMax=12G -p MemorySwapMax=2G \
     -p TimeoutStopSec=900 --setenv=PANTO_STOP_FILE="$NIGHT" --working-directory="$ENG" "${extra[@]}" \
     bash -c 'exec 9>"$0"; flock 9; exec "$@"' "$LOCK" "$PY" -m panto.cli goal "$TASK" --step "$s"
   rc=$?

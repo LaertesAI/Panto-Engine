@@ -22,7 +22,7 @@ PY
 step() {   # step NAME [unit options]
   local s=$1
   shift
-  systemd-run --user --wait --pipe -q --unit "panto-sleep-$s-$(date +%s)" -p ManagedOOMPreference=avoid \
+  systemd-run --user --wait --pipe -q --unit "panto-sleep-$s-$(date +%s)" -p MemoryMax=12G -p MemorySwapMax=2G \
     --working-directory="$ENG" "$@" \
     flock "$LOCK" "$PY" -m panto.cli sleep "$TASK" --step "$s" $EXTRA
 }

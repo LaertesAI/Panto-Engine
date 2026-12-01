@@ -99,7 +99,9 @@ PY
     sleep 300
   done
   while [ ! -e "$STOP" ]; do
-    read -r n s < <("$PY" -m panto.cli sleep "$TASK" --tag "$TAG" --step pending | grep -E '^[0-9]+ [a-z]+$')
+    n="" s=""
+    read -r n s < <(cd "$ENG" && "$PY" -m panto.cli sleep "$TASK" --tag "$TAG" --step pending | grep -E '^[0-9]+ [a-z]+$')
+    [ -n "$s" ] || { say "pending gave no step"; break; }
     [ "$n" -gt "$UNTIL" ] && { say "night $n is past $UNTIL, cycle done"; break; }
     extra=("${SEALED[@]}")
     [ "$s" = train ] && extra=("${BLOCK[@]}")
@@ -107,7 +109,11 @@ PY
     # The python process holds the lock through fd 9 and is the main process of the unit, so a pause can signal it
     # alone (--kill-whom=main) and it saves before it exits.
     # shellcheck disable=SC2086
-    systemd-run --user --wait --pipe -q --unit "panto-dream-step-$s-$(date +%s)" -p ManagedOOMPreference=avoid \
+    until awk '/MemAvailable/ {a = $2} /SwapTotal/ {t = $2} /SwapFree/ {f = $2} END {exit !(a >= 6 * 1048576 && t - f < 12 * 1048576)}' /proc/meminfo; do
+      [ -e "$STOP" ] && break 2
+      sleep 120                       # RAM guard: systemd-oomd killed the desktop at 31.6 of 33.5 GB (01.12.2026)
+    done
+    systemd-run --user --wait --pipe -q --unit "panto-dream-step-$s-$(date +%s)" -p MemoryMax=12G -p MemorySwapMax=2G \
       -p TimeoutStopSec=900 --setenv=PANTO_STOP_FILE="$STOP" --working-directory="$ENG" "${extra[@]}" \
       bash -c 'exec 9>"$0"; flock 9; exec "$@"' "$LOCK" "$PY" -m panto.cli sleep "$TASK" --tag "$TAG" --step "$s" \
       --night "$n" $OPTS
