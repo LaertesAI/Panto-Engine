@@ -152,7 +152,8 @@ def cmd_train(t, a):
               targets_file=os.path.join(t.spec.path("data"), a.targets) if a.targets else None,
               data_file=os.path.join(t.spec.path("data"), a.data) if a.data else None,
               layers=parse_layers(a.layers), unfreeze=a.unfreeze, decision_weight=a.decision_weight,
-              map_every=a.map_every, map_guard=a.map_guard or None)
+              map_every=a.map_every, map_guard=a.map_guard or None, early_stop=a.early_stop,
+              stability_lr=a.stability_lr)
 
 
 def cmd_weightmap(t, a):
@@ -288,7 +289,7 @@ def cmd_loop(t, a):
     _gpu()
     train.run(t, rd, os.path.join(cache, "adapter"), mode=a.mode, think=think, epochs=a.epochs, lr=a.lr,
               seed=a.seed, weight=a.weight, rank=a.rank, soft_path=soft, batch_size=a.batch_size,
-              token_budget=a.token_budget)
+              token_budget=a.token_budget, early_stop=a.early_stop, stability_lr=a.stability_lr)
     import gc
     import torch
     gc.collect()
@@ -378,7 +379,12 @@ def main(argv=None):
                            p.add_argument("--map-every", type=int, default=None,
                                           help="write a weight map line every N steps (PANTO_MAP_EVERY), 0 = off"),
                            p.add_argument("--map-guard", default="",
-                                          help="adapter folder whose top directions the weight map watches"))
+                                          help="adapter folder whose top directions the weight map watches"),
+                           p.add_argument("--early-stop", action="store_true",
+                                          help="stop when the weight map plateaus (PANTO_EARLY_STOP=1, needs the map)"),
+                           p.add_argument("--stability-lr", action="store_true",
+                                          help="lower the LR of modules whose direction keeps turning "
+                                               "(PANTO_STABILITY_LR=1, needs the map)"))
     p = add("data")
     p.add_argument("--split", choices=["test", "train"], required=True)
     p.add_argument("--seed", type=int, default=1)
