@@ -8,6 +8,8 @@ anchor A (any mode): + A * KL(base || student) at the target tokens, the base be
        the untrained model where the target does not force a change. r9-q3 lost 8 to 33 points against untrained
        Qwen3-0.6B on official BFCL (28.11.2026). anchor_sources limits the anchor to rows of these sources.
 targets: a jsonl of {"id", "target"} that replaces task.target for those rows (panto selfgen writes it).
+rows: a list of rows in place of a data file (panto sleep). A row may carry "_target" (its own target text), "_ce"
+       (false: no cross entropy, the row trains through the anchor alone, a dream) and "_anchor" (true or false).
 The output layer runs in chunks of 192 positions, so the memory stays bounded on a 6 GB card.
 """
 import math
@@ -89,12 +91,13 @@ def batch_loss(model, batch, dev, weight, anchor=0.0):
 
 def run(task, run_dir, out_dir, mode="mix", think=True, epochs=1, lr=3e-4, seed=0, weight=0.5, rank=16,
         batch_size=12, token_budget=7000, soft_path=None, data_file=None, probe=0, limit=0, anchor=0.0,
-        anchor_sources=None, targets_file=None):
+        anchor_sources=None, targets_file=None, rows=None):
     from peft import LoraConfig, get_peft_model
     spec = task.spec
     t0 = time.time()
     data_file = data_file or os.path.join(spec.path("data"), spec["train_file"])
-    rows = read_jsonl(data_file)
+    rows_given = None if rows is None else f"{len(rows)} rows passed in"
+    rows = read_jsonl(data_file) if rows is None else rows
     if limit:
         rows = rows[:limit]
     tok = load_tok(spec["student"])
@@ -105,11 +108,14 @@ def run(task, run_dir, out_dir, mode="mix", think=True, epochs=1, lr=3e-4, seed=
     ex, aligned, replaced = [], 0, 0
     for r in rows:
         p = tok(task.prompt(tok, r, think), add_special_tokens=False).input_ids
-        tgt = over.get(r["id"]) if think else None
+        tgt = (r.get("_target") or over.get(r["id"])) if think else None
         replaced += tgt is not None
         a = tok((tgt or task.target(r, think)) + eot, add_special_tokens=False).input_ids
-        e = {"ids": p + a, "p0": len(p), "m": len(a), "ce": mode != "soft",
-             "anchor": anchor > 0 and (not srcs or r.get("source") in srcs)}
+        anc = r["_anchor"] if "_anchor" in r else (not srcs or r.get("source") in srcs)
+        e = {"ids": p + a, "p0": len(p), "m": len(a), "ce": mode != "soft" and r.get("_ce", True),
+             "anchor": anchor > 0 and bool(anc)}
+        if not e["ce"] and not e["anchor"]:
+            continue                                      # a dream without anchor carries no loss
         s = soft.get(r["id"])
         if s is not None and s["ids"] == a:
             e["soft"] = (s["topk_idx"], s["topk_logp"])
@@ -171,7 +177,9 @@ def run(task, run_dir, out_dir, mode="mix", think=True, epochs=1, lr=3e-4, seed=
             if probe and step >= probe:
                 break
     meta = dict(stage="train", time=now(), mode=mode, think=think, base=spec["student"], teacher=spec.get("teacher"),
-                data_file=os.path.basename(data_file), data_hash=file_hash(data_file), examples=len(ex),
+                data_file=os.path.basename(data_file) if rows_given is None else rows_given,
+                data_hash=file_hash(data_file) if rows_given is None else None, examples=len(ex),
+                dreams=sum(1 for e in ex if not e["ce"]),
                 with_teacher_labels=aligned, batches=len(batches), steps=step, epochs=epochs, lr=lr, seed=seed,
                 kl_weight=weight if mode != "gold" else 0.0, rank=rank, alpha=2 * rank, train_seconds=round(t.s, 1),
                 tokens=tokens, tokens_per_s=round(tokens / max(t.s, 1e-9)),

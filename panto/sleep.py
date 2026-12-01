@@ -1,0 +1,272 @@
+"""panto sleep: one night of the sleep cycle on a LoRA student (Paper 79 section 6.3, Paper 80 section 6.2).
+
+A night has three steps. Each step is its own command, so a wrapper can run the train step in a systemd unit that
+cannot read the test sets (InaccessiblePaths, see night.sh).
+
+  prepare   The night base is the merged model of the last released night (night 1: task.json student).
+            dreams:   the night base answers replay rows (old tools) greedily. The answers enter training with the KL
+                      anchor alone (no cross entropy), dream_frac of all training rows. The anchor teacher is the
+                      night base with the adapter switched off, so the KL pulls toward the last released model.
+            practice: the night base samples k answers per practice row at temperature T. The task's own scorer
+                      checks each one (call_ok: the whole call equals gold, strict JSON). Every passed answer goes
+                      into bank.jsonl once per (id, text). The bank only grows; no entry is ever replaced.
+            The training rows are all bank entries, real gold rows (real_frac of the non dream rows) and the dreams.
+            Rows whose id or request text sits in a test set are dropped here and counted.
+  train     LoRA on the night base, mode gold, anchor on the dreams (and on every row with --anchor-all). It reads
+            night_<n>/train_rows.jsonl and nothing else from data/.
+  morning   The new adapter and the night base are scored on the gate sets (frozen test sets). The night is released
+            when no gate set falls by more than max_drop points and the mean change is at least min_gain. A released
+            adapter is merged into the next night base (W + scale * B A, exact, so a LoRA adapter needs no
+            distillation to consolidate). A rejected night leaves the base as it was. The bank keeps its entries.
+
+Files (TAG names one cycle, default "sleep"): <runs>/<TAG>/state.json, bank.jsonl, night_<n>/ (dreams.jsonl,
+train_rows.jsonl, prepare.json, gate.json); adapters in <cache>/<TAG>-n<n>/adapter; night bases in
+<cache>/<TAG>/base_n<n> (about 1.2 GB each in bf16). panto sleep --step init --base DIR starts a cycle on a model folder.
+Other panto commands on a night run need PANTO_STUDENT=<night base> (gate.json names it).
+"""
+import gc
+import hashlib
+import os
+import random
+import time
+
+import torch
+
+from .gpu import Timer, log_job
+from .io import now, read_json, read_jsonl, write_json, write_jsonl
+
+TAG = "sleep"          # name of one cycle (one seed): runs/<TAG>/, runs/<TAG>-n<n>/, <cache>/<TAG>/, set by --tag
+
+
+def paths(task):
+    d = os.path.join(task.spec.path("runs"), TAG)
+    os.makedirs(d, exist_ok=True)
+    return d, os.path.join(d, "state.json"), os.path.join(d, "bank.jsonl")
+
+
+def load_state(task):
+    _, sp, _ = paths(task)
+    return read_json(sp, {"night": 0, "base": task.spec["student"], "history": [], "base_evals": {}})
+
+
+def init(task, base):
+    """Starts a cycle on a model folder (for example panto export of the best run) in place of task.json student."""
+    _, sp, _ = paths(task)
+    if os.path.exists(sp):
+        raise SystemExit(f"{sp} exists: this cycle has started, use another --tag")
+    b = os.path.expanduser(base)
+    st = {"night": 0, "base": os.path.abspath(b) if os.path.exists(b) else base, "history": [], "base_evals": {}}
+    write_json(sp, st)
+    print(st, flush=True)
+    return st
+
+
+def night_dir(task, n):
+    d = os.path.join(paths(task)[0], f"night_{n}")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def _free():
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
+def _text_key(row):
+    return hashlib.sha1(str(row.get("request", "")).strip().lower().encode()).hexdigest()
+
+
+def test_keys(task):
+    """Ids and request hashes of every test set row. Only prepare and morning call this, never train."""
+    ids, texts = set(), set()
+    for fname in task.spec["test_sets"].values():
+        for r in read_jsonl(os.path.join(task.spec.path("data"), fname)):
+            ids.add(r["id"])
+            texts.add(_text_key(r))
+    return ids, texts
+
+
+def drop_test_rows(rows, ids, texts):
+    keep = [r for r in rows if r["id"] not in ids and _text_key(r) not in texts]
+    return keep, len(rows) - len(keep)
+
+
+def bank_add(bank, seen, row, target, night):
+    """Appends one passed answer unless the same (id, target) is already in the bank (seen holds those pairs).
+    Returns True when added."""
+    key = (row["id"], target)
+    if key in seen:
+        return False
+    seen.add(key)
+    bank.append({"id": row["id"], "target": target, "night": night, "row": row})
+    return True
+
+
+def mix_rows(bank, practice, dreams, real_frac, dream_frac, seed):
+    """Training rows of one night: every bank entry, real gold rows and dreams.
+    real rows = real_frac of the non dream rows, dreams = dream_frac of all rows (both rounded, capped by supply)."""
+    rng = random.Random(seed)
+    own = [dict(b["row"], _target=b["target"], _anchor=False) for b in bank]
+    n_real = round(real_frac / (1 - real_frac) * len(own)) if own else len(practice)
+    real = [dict(r, _anchor=False) for r in rng.sample(practice, min(n_real, len(practice)))]
+    n_dream = round(dream_frac / (1 - dream_frac) * (len(own) + len(real)))
+    dr = [dict(d["row"], _target=d["target"], _ce=False, _anchor=True) for d in rng.sample(dreams, min(n_dream, len(dreams)))]
+    rows = own + real + dr
+    rng.shuffle(rows)
+    return rows, dict(bank=len(own), real=len(real), dreams=len(dr))
+
+
+def gate(new, base, max_drop=1.0, min_gain=0.0):
+    """new, base: {set: call_ok_rate in points}. Released when no set falls by more than max_drop points and the mean
+    change is at least min_gain."""
+    delta = {s: round(new[s] - base[s], 2) for s in new if s in base}
+    worst = min(delta.values()) if delta else 0.0
+    mean = sum(delta.values()) / len(delta) if delta else 0.0
+    ok = bool(delta) and worst >= -max_drop and mean >= min_gain
+    return dict(delta=delta, worst=round(worst, 2), mean=round(mean, 2), released=ok)
+
+
+def _generate(task, model, tok, rows, think, k, temperature, batch_size, token_budget, max_new, seed):
+    from .generate import batches_by_length, decode_batch
+    prompts = [task.prompt(tok, r, think) for r in rows]
+    lens = [len(tok(p, add_special_tokens=False).input_ids) for p in prompts]
+    dev = next(model.parameters()).device
+    gen = torch.Generator(device=dev).manual_seed(seed) if temperature > 0 else None
+    outs = [[] for _ in rows]
+    for _ in range(k):
+        for idx in batches_by_length(lens, batch_size, token_budget):
+            for i, o in zip(idx, decode_batch(model, tok, [prompts[i] for i in idx], task, think, None, max_new,
+                                              temperature, gen)):
+                outs[i].append(o["output"].strip())
+    return outs
+
+
+def prepare(task, night, practice_file=None, replay_file=None, k=4, temperature=0.8, real_frac=0.3, dream_frac=0.25,
+            practice_limit=0, replay_limit=0, think=True, batch_size=8, token_budget=4000, max_new=320, seed=0):
+    from .models import load_student, load_tok
+    t0 = time.time()
+    st = load_state(task)
+    base = st["base"]
+    data = task.spec.path("data")
+    nd = night_dir(task, night)
+    rng = random.Random(1000 * night + seed)
+    practice = read_jsonl(os.path.join(data, practice_file or task.spec["train_file"]))
+    replay = read_jsonl(os.path.join(data, replay_file or task.spec["train_file"]))
+    ids, texts = test_keys(task)
+    practice, drop_p = drop_test_rows(practice, ids, texts)
+    replay, drop_r = drop_test_rows(replay, ids, texts)
+    pids = {r["id"] for r in practice}
+    replay = [r for r in replay if r["id"] not in pids] or replay      # old tools: rows outside the practice set
+    if practice_limit:
+        practice = rng.sample(practice, min(practice_limit, len(practice)))
+    _, _, bp = paths(task)
+    bank = read_jsonl(bp) if os.path.exists(bp) else []
+    n_bank0 = len(bank)
+    # dreams: enough rows for dream_frac of the largest mix this night can build
+    need = round(dream_frac / (1 - dream_frac) * (n_bank0 + len(practice) * (1 + real_frac / (1 - real_frac))))
+    replay = rng.sample(replay, min(replay_limit or need, len(replay)))
+    tok = load_tok(base)
+    model = load_student(base)
+    with Timer() as t:
+        dream_out = _generate(task, model, tok, replay, think, 1, 0.0, batch_size, token_budget, max_new, seed)
+        cand = _generate(task, model, tok, practice, think, k, temperature, batch_size, token_budget, max_new,
+                         1000 * night + seed)
+    del model
+    _free()
+    dreams = [{"id": r["id"], "target": o[0], "row": r} for r, o in zip(replay, dream_out) if o and o[0]]
+    write_jsonl(os.path.join(nd, "dreams.jsonl"), [{"id": d["id"], "target": d["target"]} for d in dreams])
+    passed, added, rows_with_pass, gold_same = 0, 0, 0, 0
+    seen = {(b["id"], b["target"]) for b in bank}
+    for r, outs in zip(practice, cand):
+        hit = False
+        for o in outs:
+            if not task.score(r, o).get("call_ok"):
+                continue
+            passed += 1
+            hit = True
+            gold_same += o == task.target(r, think).strip()
+            added += bank_add(bank, seen, r, o, night)          # gold equal answers count too (Paper 80: keep all passes)
+        rows_with_pass += hit
+    write_jsonl(bp, bank)
+    rows, mix = mix_rows(bank, practice, dreams, real_frac, dream_frac, 1000 * night + seed)
+    write_jsonl(os.path.join(nd, "train_rows.jsonl"), rows)
+    meta = dict(stage="sleep_prepare", time=now(), night=night, base=base, practice_rows=len(practice),
+                replay_rows=len(replay), dropped_test_rows=dict(practice=drop_p, replay=drop_r), k=k,
+                temperature=temperature, candidates=len(practice) * k, passed=passed, rows_with_pass=rows_with_pass,
+                identical_to_gold=gold_same, bank_before=n_bank0, bank_added=added, bank_after=len(bank),
+                pass_rate=round(passed / max(1, len(practice) * k), 4), mix=mix, real_frac=real_frac,
+                dream_frac=dream_frac, seconds=round(t.s, 1))
+    write_json(os.path.join(nd, "prepare.json"), meta)
+    log_job(nd, "sleep_prepare", time.time() - t0, rows=len(practice) * k + len(replay))
+    print(meta, flush=True)
+    return meta
+
+
+def train(task, night, out_dir, anchor=0.3, anchor_all=False, lr=2e-4, rank=16, batch_size=8, token_budget=4500,
+          seed=0, think=True, probe=0):
+    from . import train as T
+    st = load_state(task)
+    rows = read_jsonl(os.path.join(night_dir(task, night), "train_rows.jsonl"))
+    if anchor <= 0 and any(r.get("_ce") is False for r in rows):
+        raise SystemExit("dreams train through the anchor alone: set --anchor above 0")
+    if anchor_all:
+        for r in rows:
+            r["_anchor"] = True
+    task.spec["student"] = st["base"]
+    run_dir = os.path.join(task.spec.path("runs"), f"{TAG}-n{night}")
+    os.makedirs(run_dir, exist_ok=True)
+    meta = T.run(task, run_dir, out_dir, mode="gold", think=think, lr=lr, seed=seed, rank=rank, batch_size=batch_size,
+                 token_budget=token_budget, anchor=anchor, rows=rows, probe=probe)
+    _free()
+    return meta
+
+
+def _rates(results):
+    return {k: round(100 * v["all"]["call_ok_rate"], 2) for k, v in results.items()}
+
+
+def morning(task, night, adapter, sets=None, max_drop=1.0, min_gain=0.0, think=True, batch_size=6, token_budget=4000,
+            limit=0):
+    from .evaluate import evaluate
+    from .models import load_student, load_tok
+    t0 = time.time()
+    _, sp, _ = paths(task)
+    st = load_state(task)
+    base = st["base"]
+    task.spec["student"] = base
+    sets = sets or list(task.spec["test_sets"])
+    run_dir = os.path.join(task.spec.path("runs"), f"{TAG}-n{night}")
+    key = f"{base}|{','.join(sorted(sets))}|{limit}"
+    if key not in st.setdefault("base_evals", {}):
+        bdir = os.path.join(paths(task)[0], "base_eval", f"n{night}")
+        os.makedirs(bdir, exist_ok=True)
+        st["base_evals"][key] = _rates(evaluate(task, bdir, None, think=think, sets=sets, batch_size=batch_size,
+                                                token_budget=token_budget, limit=limit))
+        _free()
+    b = st["base_evals"][key]
+    n = _rates(evaluate(task, run_dir, adapter, think=think, sets=sets, batch_size=batch_size,
+                        token_budget=token_budget, limit=limit))
+    _free()
+    g = gate(n, b, max_drop, min_gain)
+    out = dict(stage="sleep_morning", time=now(), night=night, base_in=base, adapter=adapter, new=n, base=b, **g,
+               max_drop=max_drop, min_gain=min_gain, lora_scale=float(os.environ.get("PANTO_LORA_SCALE", "1")))
+    if g["released"]:
+        nb = os.path.join(task.spec.path("cache"), TAG, f"base_n{night}")
+        os.makedirs(nb, exist_ok=True)
+        tok = load_tok(base)
+        model = load_student(base, adapter)                 # merged: W + scale * B A
+        model.save_pretrained(nb, safe_serialization=True)
+        tok.save_pretrained(nb)
+        del model
+        _free()
+        st["base"] = nb
+        st["base_evals"][f"{nb}|{','.join(sorted(sets))}|{limit}"] = n
+    out["base_out"] = st["base"]
+    st["night"] = max(st["night"], night)
+    st["history"].append({k: out[k] for k in ("night", "base_in", "base_out", "released", "worst", "mean", "delta")})
+    write_json(os.path.join(night_dir(task, night), "gate.json"), out)
+    write_json(sp, st)
+    log_job(night_dir(task, night), "sleep_morning", time.time() - t0)
+    print({k: out[k] for k in ("night", "new", "base", "delta", "released", "base_out")}, flush=True)
+    return out
