@@ -7,6 +7,9 @@ goal.json next to task.json:
   data         training file split into slices (default train_file), slices  number of slices (10)
   base         {train option: value}, the starting configuration of a round
   knobs        {train option: [values]}, the search space; one knob changes per round
+  beat         {"model": HF id, "margin": points}: the goal also asks to beat this model (the untrained base) by
+               margin on every target set; its scores are measured once (step reference), and each target becomes
+               max(target, reference + margin)
   max_drop     largest allowed fall of one set in points (1.0)
   min_gain     smallest drop of the shortfall, or rise of the mean when the shortfall is 0, to promote (0.25)
 
@@ -53,6 +56,16 @@ def load_goal(task):
     return g
 
 
+def effective_targets(task, g):
+    """Targets after the beat rule: max(goal.json target, reference score + margin) per set."""
+    t = dict(g["targets"])
+    ref = read_json(os.path.join(gdir(task), "reference.json"), {}).get("scores")
+    if g.get("beat") and ref:
+        m = float(g["beat"].get("margin", 1.0))
+        t = {s: round(max(v, ref.get(s, 0.0) + m), 2) for s, v in t.items()}
+    return t
+
+
 def gdir(task):
     d = os.path.join(task.spec.path("runs"), "goal")
     os.makedirs(d, exist_ok=True)
@@ -93,9 +106,10 @@ def decide_rule(new, old, g):
     """Promote when no set falls by more than max_drop and the shortfall drops by at least min_gain, or the shortfall
     stays at 0 and the mean of all sets rises by at least min_gain."""
     sets = sets_of(g)
+    targets = g.get("_targets") or g["targets"]
     delta = {s: round(new[s] - old[s], 2) for s in sets if s in new and s in old}
     worst = min(delta.values()) if delta else 0.0
-    sf_new, sf_old = shortfall(new, g["targets"]), shortfall(old, g["targets"])
+    sf_new, sf_old = shortfall(new, targets), shortfall(old, targets)
     gain = mean(new, sets) - mean(old, sets)
     better = sf_new <= sf_old - g["min_gain"] or (sf_old == 0 and sf_new == 0 and gain >= g["min_gain"])
     return dict(delta=delta, worst=round(worst, 2), shortfall_old=sf_old, shortfall_new=sf_new,
@@ -159,6 +173,8 @@ def pending(task):
     st = load_state(task, g)
     if st["done"]:
         return st["round"], ("final" if not os.path.exists(os.path.join(gdir(task), "final.json")) else "done")
+    if g.get("beat") and not os.path.exists(os.path.join(gdir(task), "reference.json")):
+        return st["round"], "reference"
     S.TAG = g["cycle"]
     if not os.path.exists(S.paths(task)[1]):
         return st["round"], "wait"
@@ -197,6 +213,18 @@ def _eval_sets(task, g, run_dir, adapter, part_path, batch_size, token_budget):
     return part
 
 
+def step_reference(task, batch_size=6, token_budget=4000):
+    """Scores of the model to beat (goal.json beat.model) on the target and guard sets, measured once."""
+    g = load_goal(task)
+    model = g["beat"]["model"]
+    task.spec["student"] = model
+    part_p = os.path.join(gdir(task), "reference_partial.json")
+    scores = _eval_sets(task, g, os.path.join(gdir(task), "reference"), None, part_p, batch_size, token_budget)
+    write_json(os.path.join(gdir(task), "reference.json"), dict(model=model, time=now(), scores=scores))
+    os.remove(part_p)
+    print({"reference": model, "scores": scores, "targets": effective_targets(task, g)}, flush=True)
+
+
 def step_base_eval(task, batch_size=6, token_budget=4000):
     g = load_goal(task)
     cyc = champion(task, g)
@@ -211,7 +239,7 @@ def step_base_eval(task, batch_size=6, token_budget=4000):
     cyc.setdefault("base_evals", {})[key] = scores
     write_json(S.paths(task)[1], cyc)
     os.remove(part_p)
-    print({"champion": cyc["base"], "scores": scores, "shortfall": shortfall(scores, g["targets"])}, flush=True)
+    print({"champion": cyc["base"], "scores": scores, "shortfall": shortfall(scores, effective_targets(task, g))}, flush=True)
 
 
 def slice_rows(task, g, k):
@@ -278,7 +306,9 @@ def step_decide(task):
     new = read_json(os.path.join(d, "eval_partial.json"))
     cyc = champion(task, g)
     old, key = champion_scores(task, g, cyc)
-    out = dict(round=n, time=now(), config=meta["config"], kind=meta["kind"], base_in=meta["base"], new=new, old=old)
+    g["_targets"] = effective_targets(task, g)
+    out = dict(round=n, time=now(), config=meta["config"], kind=meta["kind"], base_in=meta["base"], new=new, old=old,
+               targets=g["_targets"])
     if cyc["base"] != meta["base"]:
         out.update(promote=False, stale=True)            # a night was released while this round ran
     else:
@@ -305,7 +335,7 @@ def step_decide(task):
         st["tried"].append(dict(meta["config"]))
         out["base_out"] = cyc["base"]
     best = new if out["promote"] else old
-    st["done"] = shortfall(best, g["targets"]) == 0
+    st["done"] = shortfall(best, g["_targets"]) == 0
     st["history"].append({k: out.get(k) for k in ("round", "config", "kind", "promote", "worst", "shortfall_old",
                                                    "shortfall_new", "mean_gain", "stale")})
     st["round"] = n + 1
@@ -342,10 +372,14 @@ def status(task):
     sc, _ = champion_scores(task, g, cyc)
     L = [f"# panto goal, {now()}", "",
          f"Champion: {os.path.basename(cyc['base'].rstrip('/'))}. Offener Schritt: Runde {n} {step}."]
+    tg = effective_targets(task, g)
+    ref = read_json(os.path.join(gdir(task), "reference.json"), {})
+    if ref:
+        L.append(f"Zu schlagen: {ref['model']} " + ", ".join(f"{k} {v:.1f}" for k, v in ref["scores"].items()) + ".")
     if sc:
-        L.append(f"Fehlbetrag zum Ziel: {shortfall(sc, g['targets']):.1f} Punkte.")
+        L.append(f"Fehlbetrag zum Ziel: {shortfall(sc, tg):.1f} Punkte.")
         for s in sets_of(g):
-            t = g["targets"].get(s)
+            t = tg.get(s)
             L.append(f"- {s}: {sc.get(s, float('nan')):.1f}" + (f" (Ziel {t}, {'erreicht' if sc.get(s, 0) >= t else 'offen'})" if t else " (Wache)"))
     h = st["history"]
     L += ["", f"Runden: {len(h)}, übernommen {sum(1 for x in h if x.get('promote'))}, "
@@ -366,7 +400,8 @@ def status(task):
 
 def run_step(task, step, batch_size=6, token_budget=4000, seed=0):
     t0 = time.time()
-    fn = {"base_eval": lambda: step_base_eval(task, batch_size, token_budget), "plan": lambda: step_plan(task),
+    fn = {"reference": lambda: step_reference(task, batch_size, token_budget),
+          "base_eval": lambda: step_base_eval(task, batch_size, token_budget), "plan": lambda: step_plan(task),
           "train": lambda: step_train(task, seed), "eval": lambda: step_eval(task, batch_size, token_budget),
           "decide": lambda: step_decide(task), "final": lambda: step_final(task, batch_size, token_budget)}
     if step not in fn:

@@ -451,6 +451,19 @@ class Goal(unittest.TestCase):
         met = {"a": 91.0, "b": 52.0, "c": 70.0}
         self.assertTrue(decide_rule({"a": 92.0, "b": 52.5, "c": 70.0}, met, self.G)["promote"])    # mean rises at 0
 
+    def test_beat_targets(self):
+        import json
+        import tempfile
+        from panto import goal
+        from panto.task import TaskSpec
+        with tempfile.TemporaryDirectory() as d:
+            class T:
+                spec = TaskSpec(name="t", dir=d, runs="runs", cache="cache", data="data")
+            g = dict(self.G, beat={"model": "base", "margin": 1.0})
+            self.assertEqual(goal.effective_targets(T(), g), {"a": 90.0, "b": 50.0})
+            json.dump({"scores": {"a": 85.0, "b": 60.0}}, open(os.path.join(goal.gdir(T()), "reference.json"), "w"))
+            self.assertEqual(goal.effective_targets(T(), g), {"a": 90.0, "b": 61.0})
+
     def test_next_config_walks_neighbours(self):
         from panto.goal import next_config
         st = {"best_config": {"--lr": "2e-4"}, "tried": []}

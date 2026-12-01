@@ -390,7 +390,7 @@ def main(argv=None):
     p.add_argument("--train-budget", type=int, default=4500)
     p = add("goal")
     p.add_argument("--step", default="status",
-                   choices=["status", "pending", "next", "base_eval", "plan", "train", "eval", "decide", "final"])
+                   choices=["status", "pending", "next", "reference", "base_eval", "plan", "train", "eval", "decide", "final"])
     p.add_argument("--batch-size", type=int, default=6)
     p.add_argument("--token-budget", type=int, default=4000)
     p.add_argument("--seed", type=int, default=0)
