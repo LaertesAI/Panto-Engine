@@ -46,6 +46,7 @@ while true; do
     continue
   fi
   mem_ok || { sleep 120; continue; }
+  [ "$(nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits)" -ge 2300 ] || { sleep 120; continue; }
   n="" s=""
   read -r n s < <("$PY" -m panto.cli goal "$TASK" --step pending 2>>"$C/goal.err" | grep -E '^[0-9]+ [a-z_]+$')
   [ -n "$s" ] || { say "pending gave no step, see $C/goal.err"; sleep 600; continue; }

@@ -109,7 +109,8 @@ PY
     # The python process holds the lock through fd 9 and is the main process of the unit, so a pause can signal it
     # alone (--kill-whom=main) and it saves before it exits.
     # shellcheck disable=SC2086
-    until awk '/MemAvailable/ {a = $2} /SwapTotal/ {t = $2} /SwapFree/ {f = $2} END {exit !(a >= 6 * 1048576 && t - f < 12 * 1048576)}' /proc/meminfo; do
+    until awk '/MemAvailable/ {a = $2} /SwapTotal/ {t = $2} /SwapFree/ {f = $2} END {exit !(a >= 6 * 1048576 && t - f < 12 * 1048576)}' /proc/meminfo \
+          && [ "$(nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits)" -ge 2300 ]; do
       [ -e "$STOP" ] && break 2
       sleep 120                       # RAM guard: systemd-oomd killed the desktop at 31.6 of 33.5 GB (01.12.2026)
     done
