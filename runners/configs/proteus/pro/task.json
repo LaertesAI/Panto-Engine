@@ -1,0 +1,25 @@
+{
+  "name": "proteus-pro",
+  "role": "ML Engineering & Training Orchestration",
+  "module": "proteus_task.py",
+  "class": "ProteusTask",
+  "student": "Qwen/Qwen3-8B",
+  "teacher": "Qwen/Qwen3-14B",
+  "teacher_4bit": true,
+  "data": "data",
+  "runs": "runs",
+  "cache": "~/.cache/laertes/panto/proteus-pro",
+  "train_file": "train.jsonl",
+  "test_sets": {
+    "main": "test_main.jsonl"
+  },
+  "sealed_sets": {
+    "final": "sealed_final.jsonl"
+  },
+  "sealed_max_uses": 3,
+  "datasets": [
+    "panto_run_logs",
+    "bigcode/commitpackft"
+  ],
+  "format": "qwen3_native"
+}

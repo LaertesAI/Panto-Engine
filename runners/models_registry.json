@@ -1,0 +1,92 @@
+{
+  "models": {
+    "nostos": {
+      "role": "Tool-Calling & Agent Routing",
+      "module": "nostos_task.py",
+      "class": "NostosTask",
+      "datasets": ["bfcl", "when2call", "penelope_traces"],
+      "tiers": {
+        "mini": {"student": "Qwen/Qwen3-0.6B", "teacher": "Qwen/Qwen2.5-1.5B-Instruct", "batch_size": 24, "token_budget": 24000, "lr": "2e-4", "vram_gb": 6},
+        "standard": {"student": "Qwen/Qwen3-1.7B", "teacher": "Qwen/Qwen3-4B", "batch_size": 16, "token_budget": 16000, "lr": "1.5e-4", "vram_gb": 16},
+        "pro": {"student": "Qwen/Qwen3-4B", "teacher": "Qwen/Qwen3-8B", "batch_size": 8, "token_budget": 12000, "lr": "1e-4", "vram_gb": 24}
+      }
+    },
+    "telemach": {
+      "role": "Coding & Agentic Patching",
+      "module": "telemach_task.py",
+      "class": "TelemachTask",
+      "datasets": ["bigcode/commitpackft", "SWE-bench/SWE-smith-trajectories", "m-a-p/CodeFeedback-Filtered-Instruction"],
+      "tiers": {
+        "mini": {"student": "Qwen/Qwen2.5-Coder-1.5B-Instruct", "teacher": "Qwen/Qwen2.5-Coder-7B-Instruct", "batch_size": 16, "token_budget": 16000, "lr": "2e-4", "vram_gb": 16},
+        "standard": {"student": "Qwen/Qwen2.5-Coder-7B-Instruct", "teacher": "Qwen/Qwen2.5-Coder-14B-Instruct", "batch_size": 8, "token_budget": 12000, "lr": "1e-4", "vram_gb": 24},
+        "pro": {"student": "mistralai/Devstral-Small-2505", "teacher": "Qwen/Qwen3-Coder-Next", "batch_size": 4, "token_budget": 8000, "lr": "5e-5", "vram_gb": 48}
+      }
+    },
+    "utis": {
+      "role": "Privacy & PII Redaction (DE/EN + Code Secrets)",
+      "module": "utis_task.py",
+      "class": "UtisTask",
+      "datasets": ["ai4privacy/pii-masking-400k", "gretelai/gretel-pii-masking-en-v1", "bigcode/bigcode-pii-dataset-training"],
+      "tiers": {
+        "mini": {"student": "Qwen/Qwen3-0.6B", "teacher": "Qwen/Qwen3-1.7B", "batch_size": 32, "token_budget": 24000, "lr": "2e-4", "vram_gb": 6},
+        "standard": {"student": "Qwen/Qwen3-1.7B", "teacher": "Qwen/Qwen3-4B", "batch_size": 16, "token_budget": 16000, "lr": "1.5e-4", "vram_gb": 16},
+        "pro": {"student": "Qwen/Qwen3-4B", "teacher": "Qwen/Qwen3-8B", "batch_size": 8, "token_budget": 12000, "lr": "1e-4", "vram_gb": 24}
+      }
+    },
+    "aiolos": {
+      "role": "Tool-Output Compression & Summarization",
+      "module": "aiolos_task.py",
+      "class": "AiolosTask",
+      "datasets": ["penelope_tool_outputs", "build_test_logs"],
+      "tiers": {
+        "mini": {"student": "Qwen/Qwen3-0.6B", "teacher": "Qwen/Qwen3-1.7B", "batch_size": 24, "token_budget": 24000, "lr": "2e-4", "vram_gb": 6},
+        "standard": {"student": "Qwen/Qwen3-1.7B", "teacher": "Qwen/Qwen3-4B", "batch_size": 16, "token_budget": 16000, "lr": "1.5e-4", "vram_gb": 16},
+        "pro": {"student": "Qwen/Qwen3-4B", "teacher": "Qwen/Qwen3-8B", "batch_size": 8, "token_budget": 12000, "lr": "1e-4", "vram_gb": 24}
+      }
+    },
+    "argos": {
+      "role": "Judge & Verification",
+      "module": "argos_task.py",
+      "class": "ArgosTask",
+      "datasets": ["prometheus-eval/Feedback-Collection", "penelope_validator_runs"],
+      "tiers": {
+        "mini": {"student": "Qwen/Qwen3-1.7B", "teacher": "Qwen/Qwen3-4B", "batch_size": 16, "token_budget": 16000, "lr": "1.5e-4", "vram_gb": 16},
+        "standard": {"student": "Qwen/Qwen3-4B", "teacher": "Qwen/Qwen3-8B", "batch_size": 8, "token_budget": 12000, "lr": "1e-4", "vram_gb": 24},
+        "pro": {"student": "Qwen/Qwen3-8B", "teacher": "Qwen/Qwen3-14B", "batch_size": 4, "token_budget": 8000, "lr": "8e-5", "vram_gb": 40}
+      }
+    },
+    "klea": {
+      "role": "Dataset Filtering & Quality Gate",
+      "module": "klea_task.py",
+      "class": "KleaTask",
+      "datasets": ["penelope_filter_labels", "synthetic_corruptions"],
+      "tiers": {
+        "mini": {"student": "Qwen/Qwen3-0.6B", "teacher": "Qwen/Qwen3-1.7B", "batch_size": 32, "token_budget": 24000, "lr": "2e-4", "vram_gb": 6},
+        "standard": {"student": "Qwen/Qwen3-1.7B", "teacher": "Qwen/Qwen3-4B", "batch_size": 16, "token_budget": 16000, "lr": "1.5e-4", "vram_gb": 16},
+        "pro": {"student": "Qwen/Qwen3-4B", "teacher": "Qwen/Qwen3-8B", "batch_size": 8, "token_budget": 12000, "lr": "1e-4", "vram_gb": 24}
+      }
+    },
+    "proteus": {
+      "role": "ML Engineering & Training Orchestration",
+      "module": "proteus_task.py",
+      "class": "ProteusTask",
+      "datasets": ["panto_run_logs", "bigcode/commitpackft"],
+      "tiers": {
+        "mini": {"student": "Qwen/Qwen2.5-Coder-1.5B-Instruct", "teacher": "Qwen/Qwen2.5-Coder-7B-Instruct", "batch_size": 16, "token_budget": 16000, "lr": "2e-4", "vram_gb": 16},
+        "standard": {"student": "Qwen/Qwen2.5-Coder-7B-Instruct", "teacher": "Qwen/Qwen2.5-Coder-14B-Instruct", "batch_size": 8, "token_budget": 12000, "lr": "1e-4", "vram_gb": 24},
+        "pro": {"student": "Qwen/Qwen3-8B", "teacher": "Qwen/Qwen3-14B", "batch_size": 4, "token_budget": 8000, "lr": "8e-5", "vram_gb": 40}
+      }
+    },
+    "tiresias": {
+      "role": "Request Router & Escalation Decisions",
+      "module": "tiresias_task.py",
+      "class": "TiresiasTask",
+      "datasets": ["penelope_router_traces", "when2call"],
+      "tiers": {
+        "mini": {"student": "Qwen/Qwen3-0.6B", "teacher": "Qwen/Qwen3-1.7B", "batch_size": 32, "token_budget": 24000, "lr": "2e-4", "vram_gb": 6},
+        "standard": {"student": "Qwen/Qwen3-1.7B", "teacher": "Qwen/Qwen3-4B", "batch_size": 16, "token_budget": 16000, "lr": "1.5e-4", "vram_gb": 16},
+        "pro": {"student": "Qwen/Qwen3-4B", "teacher": "Qwen/Qwen3-8B", "batch_size": 8, "token_budget": 12000, "lr": "1e-4", "vram_gb": 24}
+      }
+    }
+  }
+}

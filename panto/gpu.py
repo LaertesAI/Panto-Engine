@@ -9,10 +9,21 @@ import torch
 from .io import now
 
 
+def vram_gb():
+    """Total VRAM of GPU 0 in GiB, or 0.0 when no CUDA device is available."""
+    if not torch.cuda.is_available():
+        return 0.0
+    try:
+        return round(torch.cuda.get_device_properties(0).total_memory / 2**30, 1)
+    except Exception:
+        return 0.0
+
+
 def wait_free(max_minutes=45, limit_mib=1024, poll_s=30):
-    """Waits until no other python process holds more than limit_mib on the GPU. Returns the minutes waited.
-    A run of another session keeps its card; this run starts after it."""
+    """Waits until no other python process holds more than limit_mib on the GPU (Linux) or until sufficient VRAM is
+    free (Windows / Colab containers without /proc). Returns the minutes waited."""
     me = os.getpid()
+    has_proc = os.path.isdir("/proc")
     t0 = time.time()
     while True:
         busy = []
@@ -22,19 +33,29 @@ def wait_free(max_minutes=45, limit_mib=1024, poll_s=30):
         except Exception:
             return 0.0
         for line in out.strip().splitlines():
-            pid, mem = [x.strip() for x in line.split(",")[:2]]
+            parts = [x.strip() for x in line.split(",")[:2]]
+            if len(parts) < 2:
+                continue
+            pid, mem = parts
             if not pid.isdigit() or int(pid) == me:
                 continue
-            try:
-                comm = open(f"/proc/{pid}/comm").read().strip()
-            except OSError:
+            used = int("".join(c for c in mem if c.isdigit()) or 0)
+            if used <= limit_mib:
                 continue
-            if comm.startswith("python") and int("".join(c for c in mem if c.isdigit()) or 0) > limit_mib:
+            if has_proc:
+                try:
+                    comm = open(f"/proc/{pid}/comm").read().strip()
+                except OSError:
+                    continue
+                if comm.startswith("python"):
+                    busy.append(int(pid))
+            else:
+                # Windows / isolated container: treat any other compute app above limit_mib as busy.
                 busy.append(int(pid))
         if not busy:
             return round((time.time() - t0) / 60, 1)
         if time.time() - t0 > max_minutes * 60:
-            raise SystemExit(f"GPU still held by python processes {busy} after {max_minutes} min")
+            raise SystemExit(f"GPU still held by processes {busy} after {max_minutes} min")
         print(f"GPU held by {busy}, waiting", flush=True)
         time.sleep(poll_s)
 

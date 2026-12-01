@@ -137,7 +137,8 @@ def cmd_train(t, a):
               limit=a.limit, batch_size=a.batch_size, token_budget=a.token_budget, anchor=a.anchor,
               anchor_sources=[x for x in a.anchor_sources.split(",") if x],
               targets_file=os.path.join(t.spec.path("data"), a.targets) if a.targets else None,
-              data_file=os.path.join(t.spec.path("data"), a.data) if a.data else None)
+              data_file=os.path.join(t.spec.path("data"), a.data) if a.data else None,
+              checkpoint_every=a.checkpoint_every, resume=a.resume)
 
 
 def cmd_eval(t, a):
@@ -188,7 +189,7 @@ def cmd_loop(t, a):
     _gpu()
     train.run(t, rd, os.path.join(cache, "adapter"), mode=a.mode, think=think, epochs=a.epochs, lr=a.lr,
               seed=a.seed, weight=a.weight, rank=a.rank, soft_path=soft, batch_size=a.batch_size,
-              token_budget=a.token_budget)
+              token_budget=a.token_budget, checkpoint_every=a.checkpoint_every, resume=a.resume)
     import gc
     import torch
     gc.collect()
@@ -269,7 +270,11 @@ def main(argv=None):
                                           help="weight of KL(base || student) at the target tokens, 0 = off"),
                            p.add_argument("--anchor-sources", default="", help="sources that get the anchor, all if empty"),
                            p.add_argument("--targets", default="", help="jsonl in data/ that replaces targets (selfgen)"),
-                           p.add_argument("--data", default="", help="training jsonl in data/ in place of train_file (arms)"))
+                           p.add_argument("--data", default="", help="training jsonl in data/ in place of train_file (arms)"),
+                           p.add_argument("--checkpoint-every", type=int, default=0,
+                                          help="save resumable adapter + optimizer checkpoint every N steps (0 = off)"),
+                           p.add_argument("--resume", action="store_true",
+                                          help="resume training from checkpoint.pt in the adapter folder if present"))
     p = add("data")
     p.add_argument("--split", choices=["test", "train"], required=True)
     p.add_argument("--seed", type=int, default=1)

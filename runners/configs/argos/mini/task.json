@@ -1,0 +1,25 @@
+{
+  "name": "argos-mini",
+  "role": "Judge & Verification",
+  "module": "argos_task.py",
+  "class": "ArgosTask",
+  "student": "Qwen/Qwen3-1.7B",
+  "teacher": "Qwen/Qwen3-4B",
+  "teacher_4bit": true,
+  "data": "data",
+  "runs": "runs",
+  "cache": "~/.cache/laertes/panto/argos-mini",
+  "train_file": "train.jsonl",
+  "test_sets": {
+    "main": "test_main.jsonl"
+  },
+  "sealed_sets": {
+    "final": "sealed_final.jsonl"
+  },
+  "sealed_max_uses": 3,
+  "datasets": [
+    "prometheus-eval/Feedback-Collection",
+    "penelope_validator_runs"
+  ],
+  "format": "qwen3_native"
+}

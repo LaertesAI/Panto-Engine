@@ -1,0 +1,26 @@
+{
+  "name": "telemach-standard",
+  "role": "Coding & Agentic Patching",
+  "module": "telemach_task.py",
+  "class": "TelemachTask",
+  "student": "Qwen/Qwen2.5-Coder-7B-Instruct",
+  "teacher": "Qwen/Qwen2.5-Coder-14B-Instruct",
+  "teacher_4bit": true,
+  "data": "data",
+  "runs": "runs",
+  "cache": "~/.cache/laertes/panto/telemach-standard",
+  "train_file": "train.jsonl",
+  "test_sets": {
+    "main": "test_main.jsonl"
+  },
+  "sealed_sets": {
+    "final": "sealed_final.jsonl"
+  },
+  "sealed_max_uses": 3,
+  "datasets": [
+    "bigcode/commitpackft",
+    "SWE-bench/SWE-smith-trajectories",
+    "m-a-p/CodeFeedback-Filtered-Instruction"
+  ],
+  "format": "qwen3_native"
+}
