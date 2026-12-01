@@ -57,6 +57,7 @@ start)
   test -f "$CONF" || exit 0
   test -e "$NIGHT" && { launch; exit 0; }
   systemctl --user is-active -q panto-dream && exit 0
+  systemctl --user is-active -q laertes-goal && { say "panto goal owns the day, no day dreams"; exit 0; }
   if systemctl --user list-units --state=active --no-legend 'nostos-*' | grep -q .; then
     say "a nostos round is queued or running, no day dreams"
     exit 0
@@ -76,13 +77,21 @@ stop)
 loop)
   # shellcheck disable=SC1090
   source "$CONF"
-  BLOCK=$("$PY" - "$TASK" <<'PY'
+  # One unit option per line, the path in quotes: the project path holds a space (night 1 failed on it, 01.12.2026).
+  blocks() {
+    "$PY" - "$TASK" "$1" <<'PY'
 import json, os, sys
 t = json.load(open(os.path.join(sys.argv[1], "task.json")))
 d = os.path.join(sys.argv[1], t.get("data", "data"))
-print(" ".join(f"-p InaccessiblePaths={os.path.join(d, f)}" for f in t["test_sets"].values()))
+files = list((t.get("sealed_sets") or {}).values())
+if sys.argv[2] == "tests":
+    files += list(t["test_sets"].values())
+for f in files:
+    print(f'--property=InaccessiblePaths="{os.path.join(d, f)}"')
 PY
-)
+  }
+  mapfile -t BLOCK < <(blocks tests)
+  mapfile -t SEALED < <(blocks sealed)
   STATE="$TASK/runs/$TAG/state.json"
   say "dreams start, cycle $TAG"
   while [ ! -e "$STOP" ] && [ ! -e "$STATE" ]; do
@@ -90,16 +99,23 @@ PY
     sleep 300
   done
   while [ ! -e "$STOP" ]; do
-    read -r n s < <("$PY" -m panto.cli sleep "$TASK" --tag "$TAG" --step pending | grep -E '^[0-9]+ [a-z]+$')
+    n="" s=""
+    read -r n s < <(cd "$ENG" && "$PY" -m panto.cli sleep "$TASK" --tag "$TAG" --step pending | grep -E '^[0-9]+ [a-z]+$')
+    [ -n "$s" ] || { say "pending gave no step"; break; }
     [ "$n" -gt "$UNTIL" ] && { say "night $n is past $UNTIL, cycle done"; break; }
-    extra=""
-    [ "$s" = train ] && extra="$BLOCK"
+    extra=("${SEALED[@]}")
+    [ "$s" = train ] && extra=("${BLOCK[@]}")
     say "night $n $s"
     # The python process holds the lock through fd 9 and is the main process of the unit, so a pause can signal it
     # alone (--kill-whom=main) and it saves before it exits.
     # shellcheck disable=SC2086
-    systemd-run --user --wait --pipe -q --unit "panto-dream-step-$s-$(date +%s)" -p ManagedOOMPreference=avoid \
-      -p TimeoutStopSec=900 --setenv=PANTO_STOP_FILE="$STOP" --working-directory="$ENG" $extra \
+    until awk '/MemAvailable/ {a = $2} /SwapTotal/ {t = $2} /SwapFree/ {f = $2} END {exit !(a >= 6 * 1048576 && t - f < 12 * 1048576)}' /proc/meminfo \
+          && [ "$(nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits)" -ge 2300 ]; do
+      [ -e "$STOP" ] && break 2
+      sleep 120                       # RAM guard: systemd-oomd killed the desktop at 31.6 of 33.5 GB (01.12.2026)
+    done
+    systemd-run --user --wait --pipe -q --unit "panto-dream-step-$s-$(date +%s)" -p MemoryMax=12G -p MemorySwapMax=2G \
+      -p TimeoutStopSec=900 --setenv=PANTO_STOP_FILE="$STOP" --working-directory="$ENG" "${extra[@]}" \
       bash -c 'exec 9>"$0"; flock 9; exec "$@"' "$LOCK" "$PY" -m panto.cli sleep "$TASK" --tag "$TAG" --step "$s" \
       --night "$n" $OPTS
     rc=$?

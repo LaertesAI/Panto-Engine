@@ -5,6 +5,7 @@ subset in metrics.json. With guard=True the tool name is forced to a listed name
 bench: requests one by one, as the router serves them: time to first token, total time, decode speed, new tokens,
 thought tokens, peak memory, load time. On the GPU or on the CPU.
 """
+import json
 import os
 import statistics
 import time
@@ -25,20 +26,50 @@ def _load(spec, adapter, dev=None):
     return tok, model, round(time.time() - t0, 1)
 
 
+def unseal_check(spec, name, force=False):
+    """A sealed set (task.json "sealed_sets") is read only by panto eval --unseal NAME, never by a loop. Every use is
+    logged in data/sealed_log.jsonl; more than sealed_max_uses (default 3) uses need --force. Returns the file."""
+    sealed = spec.get("sealed_sets") or {}
+    if name not in sealed:
+        raise SystemExit(f"no sealed set {name} in task.json")
+    path = os.path.join(spec.path("data"), sealed[name])
+    want = (read_json(os.path.join(spec.path("data"), "sealed_frozen.json")) or {}).get(name)
+    if want and want != file_hash(path):
+        raise SystemExit(f"sealed set {name} changed after it was sealed")
+    log = os.path.join(spec.path("data"), "sealed_log.jsonl")
+    used = sum(1 for r in read_jsonl(log) if r.get("set") == name) if os.path.exists(log) else 0
+    if used >= spec.get("sealed_max_uses", 3) and not force:
+        raise SystemExit(f"sealed set {name} was read {used} times already; every further read makes it less sealed "
+                         f"(--force to read anyway)")
+    return path, used
+
+
+def sealed_files(spec):
+    """Paths of every sealed set, for InaccessiblePaths in loops."""
+    return [os.path.join(spec.path("data"), f) for f in (spec.get("sealed_sets") or {}).values()]
+
+
 def evaluate(task, run_dir, adapter, think=True, guard=False, sets=None, batch_size=16, token_budget=16000,
-             limit=0, model=None, tok=None):
+             limit=0, model=None, tok=None, unseal=None, force=False, why=""):
     spec = task.spec
     t0 = time.time()
+    items = spec["test_sets"].items()
+    if unseal:
+        path, used = unseal_check(spec, unseal, force)
+        items = [(unseal, spec["sealed_sets"][unseal])]
+        with open(os.path.join(spec.path("data"), "sealed_log.jsonl"), "a", encoding="utf-8") as f:
+            f.write(json.dumps(dict(set=unseal, time=now(), use=used + 1, run_dir=run_dir, adapter=adapter,
+                                    student=spec["student"], why=why)) + "\n")
     if model is None:
         tok, model, load_s = _load(spec, adapter)
     else:
         load_s = 0.0
     results = {}
-    for name, fname in spec["test_sets"].items():
-        if sets and name not in sets:
+    for name, fname in items:
+        if sets and name not in sets and not unseal:
             continue
         path = os.path.join(spec.path("data"), fname)
-        frozen = (read_json(os.path.join(spec.path("data"), "frozen.json")) or {}).get(name)
+        frozen = None if unseal else (read_json(os.path.join(spec.path("data"), "frozen.json")) or {}).get(name)
         if frozen and frozen != file_hash(path):
             raise SystemExit(f"test set {name} changed after it was frozen ({frozen} -> {file_hash(path)})")
         rows = read_jsonl(path)
@@ -55,7 +86,7 @@ def evaluate(task, run_dir, adapter, think=True, guard=False, sets=None, batch_s
                     outs[i] = o
         scores = [task.score(r, o["output"]) for r, o in zip(rows, outs)]
         metrics = task.aggregate(rows, scores)
-        tag = name + ("_guard" if guard else "")
+        tag = ("sealed_" if unseal else "") + name + ("_guard" if guard else "")
         out_dir = os.path.join(run_dir, "eval", tag)
         write_jsonl(os.path.join(out_dir, "pred.jsonl"),
                     [dict(id=r["id"], output=o["output"], new_tokens=o["new_tokens"], **s)

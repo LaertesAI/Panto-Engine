@@ -436,5 +436,104 @@ class Idle(unittest.TestCase):
         self.assertEqual((c["step"], c["tokens"], c["sig"]), (7, 99, [1, 2]))
 
 
+class Goal(unittest.TestCase):
+    """panto goal and sealed sets (30.11.2026)."""
+    G = {"targets": {"a": 90.0, "b": 50.0}, "guard_sets": ["c"], "max_drop": 1.0, "min_gain": 0.25,
+         "knobs": {"--lr": ["1e-4", "3e-4"], "--layers": ["18-27"]}, "base": {"--lr": "2e-4"}}
+
+    def test_shortfall_and_rule(self):
+        from panto.goal import decide_rule, shortfall
+        self.assertEqual(shortfall({"a": 88.0, "b": 51.0}, self.G["targets"]), 2.0)
+        old = {"a": 88.0, "b": 51.0, "c": 70.0}
+        self.assertTrue(decide_rule({"a": 89.0, "b": 51.0, "c": 69.5}, old, self.G)["promote"])
+        self.assertFalse(decide_rule({"a": 90.0, "b": 51.0, "c": 68.0}, old, self.G)["promote"])   # c falls 2
+        self.assertFalse(decide_rule({"a": 88.1, "b": 51.0, "c": 70.0}, old, self.G)["promote"])   # gain under 0.25
+        met = {"a": 91.0, "b": 52.0, "c": 70.0}
+        self.assertTrue(decide_rule({"a": 92.0, "b": 52.5, "c": 70.0}, met, self.G)["promote"])    # mean rises at 0
+
+    def test_beat_targets(self):
+        import json
+        import tempfile
+        from panto import goal
+        from panto.task import TaskSpec
+        with tempfile.TemporaryDirectory() as d:
+            class T:
+                spec = TaskSpec(name="t", dir=d, runs="runs", cache="cache", data="data")
+            g = dict(self.G, beat={"model": "base", "margin": 1.0})
+            self.assertEqual(goal.effective_targets(T(), g), {"a": 90.0, "b": 50.0})
+            json.dump({"scores": {"a": 85.0, "b": 60.0}}, open(os.path.join(goal.gdir(T()), "reference.json"), "w"))
+            self.assertEqual(goal.effective_targets(T(), g), {"a": 90.0, "b": 61.0})
+
+    def test_next_config_walks_neighbours(self):
+        from panto.goal import next_config
+        st = {"best_config": {"--lr": "2e-4"}, "tried": []}
+        seen = []
+        for _ in range(3):
+            c, kind = next_config(st, self.G)
+            self.assertEqual(kind, "neighbour")
+            seen.append(c)
+            st["tried"].append(c)
+        self.assertEqual(seen, [{"--lr": "1e-4"}, {"--lr": "3e-4"}, {"--lr": "2e-4", "--layers": "18-27"}])
+        self.assertEqual(next_config(st, self.G), ({"--lr": "2e-4"}, "repeat"))
+
+    def test_train_kwargs(self):
+        from panto.goal import train_kwargs
+        kw = train_kwargs({"--lr": "1e-4", "--layers": "18-20", "--decision-weight": "4", "--targets": "s.jsonl"})
+        self.assertEqual(kw, {"lr": 1e-4, "layers": [18, 19, 20], "decision_weight": 4.0, "targets": "s.jsonl"})
+        with self.assertRaises(SystemExit):
+            train_kwargs({"--bogus": "1"})
+
+    def test_pending_and_plan(self):
+        import json
+        import tempfile
+        from panto import goal, sleep
+        from panto.task import TaskSpec
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(os.path.join(d, "data"))
+            with open(os.path.join(d, "data", "train.jsonl"), "w") as f:
+                for i in range(20):
+                    f.write(json.dumps({"id": f"t{i}", "request": f"r{i}"}) + "\n")
+            with open(os.path.join(d, "goal.json"), "w") as f:
+                json.dump(dict(self.G, slices=4), f)
+
+            class T:
+                spec = TaskSpec(name="t", dir=d, runs="runs", cache="cache", data="data", test_sets={},
+                                train_file="train.jsonl", student="base0")
+            task = T()
+            self.assertEqual(goal.pending(task)[1], "wait")       # no cycle yet: never start from the student
+            sleep.TAG = "dream"
+            cyc = sleep.load_state(task)
+            cyc["base_evals"] = {"base0|a,b,c|0": {"a": 80.0, "b": 40.0, "c": 70.0}}
+            with open(sleep.paths(task)[1], "w") as f:
+                json.dump(cyc, f)
+            self.assertEqual(goal.pending(task), (1, "plan"))
+            goal.step_plan(task)
+            meta = json.load(open(os.path.join(goal.rdir(task, 1), "round.json")))
+            self.assertEqual((meta["rows"], meta["config"], meta["base"]), (5, {"--lr": "1e-4"}, "base0"))
+            self.assertEqual(goal.pending(task), (1, "train"))
+            self.assertIn("Fehlbetrag zum Ziel: 20.0", goal.status(task))
+
+    def test_unseal_limit(self):
+        import json
+        import tempfile
+        from panto.evaluate import unseal_check
+        from panto.io import file_hash
+        from panto.task import TaskSpec
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(os.path.join(d, "data"))
+            open(os.path.join(d, "data", "s.jsonl"), "w").write("{}\n")
+            spec = TaskSpec(dir=d, data="data", sealed_sets={"final": "s.jsonl"}, sealed_max_uses=2)
+            json.dump({"final": file_hash(os.path.join(d, "data", "s.jsonl"))}, open(os.path.join(d, "data", "sealed_frozen.json"), "w"))
+            self.assertEqual(unseal_check(spec, "final")[1], 0)
+            with open(os.path.join(d, "data", "sealed_log.jsonl"), "w") as f:
+                f.write(json.dumps({"set": "final"}) + "\n" + json.dumps({"set": "final"}) + "\n")
+            with self.assertRaises(SystemExit):
+                unseal_check(spec, "final")
+            self.assertEqual(unseal_check(spec, "final", force=True)[1], 2)
+            open(os.path.join(d, "data", "s.jsonl"), "w").write("{}\n{}\n")
+            with self.assertRaises(SystemExit):
+                unseal_check(spec, "final", force=True)                                  # changed after sealing
+
+
 if __name__ == "__main__":
     unittest.main()
