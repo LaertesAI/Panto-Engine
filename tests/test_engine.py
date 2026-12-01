@@ -585,6 +585,16 @@ class TestResearchUpgrades(unittest.TestCase):
         ranked = list(rank_knobs_by_history(st, g).keys())
         self.assertEqual(ranked[0], "--anchor")
 
+    def test_ties_and_dare_lists(self):
+        from panto.surgery import dare_merge, ties_merge
+        d1 = [[2.0, -0.1], [0.05, -3.0]]
+        d2 = [[1.0, 0.2], [-0.05, 0.1]]
+        m = ties_merge([d1, d2], keep_frac=0.5)
+        self.assertAlmostEqual(m[0][0], 1.5)
+        self.assertAlmostEqual(m[1][1], -3.0)
+        dm = dare_merge([d1, d2], drop_p=0.5, seed=0)
+        self.assertEqual(len(dm), 2)
+
 
 if __name__ == "__main__":
     unittest.main()
