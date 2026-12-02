@@ -494,8 +494,9 @@ def run(task, run_dir, out_dir, mode="mix", think=True, epochs=1, lr=3e-4, seed=
                 auto and auto.maybe(step)
                 tokens += sum(len(e["ids"]) for e in batch)
                 if step % 20 == 0 or step == total - 1:
-                    log.append((step, round(float(loss), 4)))
-                    print(f"step {step}/{total} loss {float(loss):.4f} {time.time() - t0:.0f} s", flush=True)
+                    lv = float(loss.detach())
+                    log.append((step, round(lv, 4)))
+                    print(f"step {step}/{total} loss {lv:.4f} {time.time() - t0:.0f} s", flush=True)
                 step += 1
                 if mapper and mapper.due(step):
                     snap = mapper.snapshot(step, loss)

@@ -9,12 +9,14 @@ def device():
 
 
 def cuda_dtype(dev=None):
-    """bfloat16 on Ampere+ GPUs (L4/A100/RTX 30+), float16 on Turing/Volta (Colab T4), float32 on CPU."""
+    """bfloat16 on Ampere+ GPUs (sm_80+: L4/A100/RTX 30+), float16 on Turing/Volta (Colab T4), float32 on CPU."""
     dev = dev or device()
     if dev != "cuda":
         return torch.float32
-    if torch.cuda.is_available() and getattr(torch.cuda, "is_bf16_supported", lambda: False)():
-        return torch.bfloat16
+    if torch.cuda.is_available():
+        major, _ = torch.cuda.get_device_capability()
+        if major >= 8 and getattr(torch.cuda, "is_bf16_supported", lambda: False)():
+            return torch.bfloat16
     return torch.float16
 
 
