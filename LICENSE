@@ -1,25 +1,17 @@
-Laertes Source-Available Non-Derivative License 1.0
-Copyright (c) 2026 Laertes AI (Rene S.)
+                                 Apache License
+                           Version 2.0, January 2004
+                        http://www.apache.org/licenses/
 
-1. Free Download and Personal / Research Use
-You are granted a non-exclusive, non-transferable, royalty-free right to download,
-view, compile, and run this software solely for personal, educational, internal
-evaluation, or non-commercial academic research purposes.
+Copyright 2026 Laertes AI (Rene S.)
 
-2. No Modifications or Derivative Works
-You may NOT modify, adapt, translate, patch, fork for redistribution, or create
-derivative works based on this software, in whole or in part, without prior written
-permission from the copyright holder.
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
 
-3. No Redistribution or Commercial Use
-You may NOT redistribute, sublicense, sell, lease, host as a managed service (SaaS),
-or use this software for commercial production purposes without a separate written
-commercial license from Laertes AI.
+    http://www.apache.org/licenses/LICENSE-2.0
 
-4. Ownership and No Warranty
-All title, ownership, and intellectual property rights remain exclusively with
-Laertes AI. THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
-OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS
-FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
-
-For commercial licensing or modification permissions, contact: Laertes AI via GitHub.
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.

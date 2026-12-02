@@ -4,7 +4,7 @@
   <a href="pyproject.toml"><img src="https://img.shields.io/badge/version-0.1.0-D2693F?style=flat-square&labelColor=181818" alt="version 0.1.0"></a>
   <a href="tests/"><img src="https://img.shields.io/badge/tests-159_passing-6FA58C?style=flat-square&labelColor=181818" alt="159 tests passing"></a>
   <a href="panto/sleep.py"><img src="https://img.shields.io/badge/training-Day%2FNight_Sleep-D2693F?style=flat-square&labelColor=181818" alt="Day/Night Sleep"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Source--Available_(No_Derivatives)-D2693F?style=flat-square&labelColor=181818" alt="Source-Available Non-Derivative"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache_2.0-6FA58C?style=flat-square&labelColor=181818" alt="Apache 2.0 License"></a>
 </p>
 
 # Panto Engine
@@ -20,7 +20,7 @@ keeps the record of every run and of every error a model made.
 - **Vocabulary Pruning & Distillation (`panto/distill.py`):** Shrink student embeddings/lm_head to domain tokens with soft-label remapping and temperature-scaled KL.
 - **Looped Transformers, Entropy Curriculum & Lossless Speculative Drafting (`panto/looped.py`, `panto/curriculum.py`, `panto/specdecode.py`):** Weight-tied `LoopedBand` + `AdaptiveLoopHalting`, reference-free SimPO abstention margin loss, and exact rejection-sampling speculative verification.
 
-> **License:** Free to download, inspect, and run for personal, educational, and non-commercial research use. **No modifications, derivative works, redistribution, or commercial use** without written permission from Laertes AI. See [`LICENSE`](LICENSE).
+> **License:** Open Source under **Apache 2.0** (free for personal, research, and **commercial** use). See [`LICENSE`](LICENSE).
 
 ---
 
