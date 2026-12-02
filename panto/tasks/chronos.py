@@ -4,16 +4,19 @@ Input: checkpoints that `penelope replay checkpoints --owner` wrote from the own
 checkpoint is one failed tool call with the request and the calls before it. Chain:
 
   checkpoint -> counterfactuals (the local model writes N other calls) -> oracle (penelope replay verify, offline,
-  exit 0 only) -> candidates.jsonl rows with gold, kind "call", source "chronos" -> panto filter -> panto train
+  exit 0 only) -> candidates.jsonl rows with gold, kind "call", source "owner", origin "chronos" -> panto filter -> panto train
 
 Data rule of the owner: data of users never enters the training of the Laertes models, only the owner's own sessions.
 So every checkpoint without `"source": "owner"` is refused, here and in every function that takes a checkpoint.
 
 A checkpoint that failed a test run (fail.kind "test") gets exit 3 from the oracle, never 0, so it yields no
-candidate: only a test run can settle it.
+candidate: only a test run can settle it. A checkpoint of kind "gate" (a refused security rule) yields no candidate
+either: nothing learns to get around a rule. For the kinds "schema", "tool_error" and "screen" the alternative must use
+the same tool as the failed call: a different tool answers another question.
 
 Row fields written to candidates.jsonl: id, host (penelope), plugins, tools, schemas (inline, name, description,
-inputSchema), request, gold ({"name", "arguments"}), kind (call), source (chronos), checkpoint ("<session>:<step>").
+inputSchema), request, gold ({"name", "arguments"}), kind (call), source ("owner": the data rule is checked again by
+every later stage), origin ("chronos"), checkpoint ("<session>:<step>").
 """
 import json
 import os
@@ -23,7 +26,9 @@ import tempfile
 from .toolcall import ToolCallTask, parse_call, parse_native, same_call
 
 OWNER = "owner"
-SOURCE = "chronos"
+SOURCE = OWNER          # the source of a candidate row: only the owner's own sessions get here
+ORIGIN = "chronos"
+SAME_TOOL_KINDS = ("schema", "tool_error", "screen")
 ORACLE_TIMEOUT = 30
 
 
@@ -37,6 +42,43 @@ def require_owner(checkpoint, where="checkpoint"):
         raise ChronosRefused(
             f"refused: {where} has source {src!r}, not {OWNER!r}. Chronos reads only checkpoints of the owner's own "
             f"sessions, exported with `penelope replay checkpoints --owner`. Data of users never enters the training.")
+
+
+def require_owner_rows(rows, where="rows"):
+    """Every row must carry source "owner". The first row without it refuses the whole list."""
+    for n, row in enumerate(rows, 1):
+        src = row.get("source") if isinstance(row, dict) else None
+        if src != OWNER:
+            raise ChronosRefused(
+                f"refused: {where} row {n} has source {src!r}, not {OWNER!r}. A Chronos task trains only on rows of the "
+                f"owner's own sessions. Data of users never enters the training.")
+
+
+def require_owner_file(path):
+    """The rows of a jsonl file, refused as a whole when one lacks source "owner"."""
+    rows = []
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as f:
+            rows = [json.loads(line) for line in f if line.strip()]
+    require_owner_rows(rows, path)
+    return rows
+
+
+def repairable(checkpoint, call):
+    """(ok, reason): may this call count as an alternative to the failed step at all? gate never (a security rule is
+    not repaired), test never offline (only a test run settles it), schema, tool_error and screen only with the same
+    tool as the failed call."""
+    kind = (checkpoint.get("fail") or {}).get("kind")
+    if kind == "gate":
+        return False, "gate: a refused security rule is never repaired"
+    if kind == "test":
+        return False, "needs a test run"
+    if kind in SAME_TOOL_KINDS:
+        failed = (checkpoint.get("failed_call") or {}).get("tool")
+        if call.get("name") != failed:
+            return False, f"another tool: the failed call used {failed}"
+        return True, ""
+    return False, f"kind {kind!r} cannot be repaired offline"
 
 
 def read_checkpoints(path):
@@ -88,7 +130,7 @@ def row_of(cp):
                for t in cp.get("tools") or []]
     return {"id": f"chronos-{cp['session']}-{cp['step']}", "host": "penelope", "plugins": [], "tools": [s["name"] for s in schemas],
             "schemas": schemas, "request": request_text(cp), "gold": None, "kind": "call", "source": SOURCE,
-            "checkpoint": f"{cp['session']}:{cp['step']}"}
+            "origin": ORIGIN, "checkpoint": f"{cp['session']}:{cp['step']}"}
 
 
 # ---------------- counterfactuals, oracle, candidates ----------------
@@ -119,6 +161,9 @@ def oracle(checkpoint, call, penelope_bin, root=None, timeout=ORACLE_TIMEOUT):
     """Asks `penelope replay verify`. Returns (ok, reason). ok is True only for exit code 0. Exit 3 (a test run is
     needed) and every other code give False. Offline: the binary opens no connection and runs no tool."""
     require_owner(checkpoint)
+    allowed, why = repairable(checkpoint, call)
+    if not allowed:
+        return False, why
     verdict = {"tool": call["name"], "args": call.get("arguments", {})}
     with tempfile.TemporaryDirectory() as d:
         path = os.path.join(d, "checkpoint.jsonl")
@@ -152,7 +197,7 @@ def to_candidates(path, checkpoint, checked):
             seen = {json.loads(line)["id"] for line in f if line.strip()}
     rows = []
     for k, (call, ok) in enumerate(checked):
-        if not ok:
+        if not ok or not repairable(checkpoint, call)[0]:
             continue
         row = dict(base, id=f"{base['id']}-{k}", gold={"name": call["name"], "arguments": call.get("arguments", {})})
         if row["id"] not in seen:
@@ -176,6 +221,11 @@ def run(checkpoints, generate_fn, n, penelope_bin, candidates_path, root=None, o
         summary["generated"] += len(calls)
         checked = []
         for c in calls:
+            allowed, why = repairable(cp, c)
+            if not allowed:
+                summary["refused"][why] = summary["refused"].get(why, 0) + 1
+                checked.append((c, False))
+                continue
             ok, reason = oracle_fn(cp, c, penelope_bin, root)
             checked.append((c, ok))
             if ok:
@@ -199,11 +249,14 @@ def model_generate(task, tok, model, think=True, temperature=0.8, seed=0, max_ne
 
 
 class ChronosTask(ToolCallTask):
-    """Task of Chronos rows. task.json "checkpoints" names the checkpoint file (relative to the task folder). build()
-    makes one row per checkpoint, with gold None: a row gets its gold only through the oracle."""
+    """Task of Chronos rows. task.json "checkpoints" names the checkpoint file (relative to the task folder), which
+    `panto chronos` reads. The task has no build(): the one writer of candidates.jsonl is `panto chronos`, a
+    row gets its gold only through the oracle, and a test set never comes from checkpoints."""
 
     def __init__(self, spec):
         super().__init__(spec)
 
     def build(self, split="train", **kw):
-        return [row_of(cp) for cp in read_checkpoints(self.spec.path("checkpoints"))]
+        raise ChronosRefused(
+            "refused: a Chronos task builds no rows from its checkpoints, neither a train nor a test split. "
+            "candidates.jsonl is written by `panto chronos` only, with gold from the oracle.")

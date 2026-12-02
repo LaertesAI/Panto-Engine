@@ -42,7 +42,7 @@ def fake_model(row, n):
 
 
 def fake_oracle(cp, call, binary, root=None):
-    ok = call["arguments"].get("text") == "b"
+    ok = call["arguments"].get("text") == "b" and call["name"] == "write"
     return ok, "fake ok" if ok else "fake no"
 
 
@@ -117,13 +117,15 @@ class TestChain(unittest.TestCase):
         self.assertIn('"name": "write"', text)
         self.assertTrue(text.endswith(row["request"]))
 
-    def test_build_reads_the_checkpoint_file_of_the_task(self):
+    def test_a_chronos_task_builds_no_rows_for_any_split(self):
         with tempfile.TemporaryDirectory() as d:
             write_jsonl(os.path.join(d, "cp.jsonl"), [checkpoint(), checkpoint(step=5)])
             spec = task_mod.TaskSpec({"name": "chr", "dir": d, "checkpoints": "cp.jsonl"})
-            rows = C.ChronosTask(spec).build("train")
-            self.assertEqual([r["id"] for r in rows], ["chronos-s1-2", "chronos-s1-5"])
-            self.assertTrue(all(r["gold"] is None for r in rows))
+            for split in ("train", "test", "dev"):
+                with self.assertRaises(C.ChronosRefused):
+                    C.ChronosTask(spec).build(split)
+            self.assertEqual([r["id"] for r in (C.row_of(c) for c in C.read_checkpoints(spec.path("checkpoints")))],
+                             ["chronos-s1-2", "chronos-s1-5"])
 
     def test_counterfactuals_parse_the_fake_model_and_keep_the_checkpoint_tools(self):
         got = C.counterfactuals(fake_model, checkpoint(), 3)
@@ -136,12 +138,13 @@ class TestChain(unittest.TestCase):
             out = os.path.join(d, "data", "candidates.jsonl")
             summary = C.run([checkpoint()], fake_model, 3, "unused", out, oracle_fn=fake_oracle)
             self.assertEqual((summary["generated"], summary["verified"], summary["written"]), (3, 1, 1))
-            self.assertEqual(summary["refused"], {"fake no": 2})
+            self.assertEqual(summary["refused"], {"fake no": 1, "another tool: the failed call used write": 1})
             rows = read_jsonl(out)
             self.assertEqual(len(rows), 1)
             r = rows[0]
             self.assertEqual(r["gold"], ALTS[1])
-            self.assertEqual((r["kind"], r["source"], r["checkpoint"], r["host"]), ("call", "chronos", "s1:2", "penelope"))
+            self.assertEqual((r["kind"], r["source"], r["checkpoint"], r["host"]), ("call", "owner", "s1:2", "penelope"))
+            self.assertEqual(r["origin"], "chronos")
             # a second run adds nothing: the id is there
             C.run([checkpoint()], fake_model, 3, "unused", out, oracle_fn=fake_oracle)
             self.assertEqual(len(read_jsonl(out)), 1)
@@ -162,6 +165,96 @@ class TestChain(unittest.TestCase):
             out = os.path.join(d, "c.jsonl")
             self.assertEqual(C.to_candidates(out, checkpoint(), [(ALTS[0], False), (ALTS[1], False)]), 0)
             self.assertFalse(os.path.exists(out))
+
+
+def chronos_task_dir(d, candidates=None, train=None):
+    write_text(os.path.join(d, "task.json"), json.dumps({
+        "name": "chr", "module": "t.py", "class": "T", "student": "none", "teacher": "none", "data": "data",
+        "runs": "runs", "cache": os.path.join(d, "cache"), "checkpoints": "cp.jsonl", "test_sets": {"main": "test.jsonl"},
+        "train_file": "train.jsonl"}))
+    write_text(os.path.join(d, "t.py"), "from panto.tasks.chronos import ChronosTask\n\nclass T(ChronosTask):\n    pass\n")
+    write_jsonl(os.path.join(d, "cp.jsonl"), [checkpoint()])
+    os.makedirs(os.path.join(d, "data"), exist_ok=True)
+    if candidates is not None:
+        write_jsonl(os.path.join(d, "data", "candidates.jsonl"), candidates)
+    if train is not None:
+        write_jsonl(os.path.join(d, "data", "train.jsonl"), train)
+
+
+class TestWiring(unittest.TestCase):
+    def test_panto_data_refuses_a_chronos_task_and_leaves_the_candidates(self):
+        for split in ("train", "test", "dev"):
+            with tempfile.TemporaryDirectory() as d:
+                good = dict(C.row_of(checkpoint()), gold=ALTS[1])
+                chronos_task_dir(d, candidates=[good])
+                before = open(os.path.join(d, "data", "candidates.jsonl"), encoding="utf-8").read()
+                with self.assertRaises(SystemExit) as e:
+                    cli.main(["data", d, "--split", split])
+                self.assertIn("panto chronos", str(e.exception))
+                self.assertEqual(open(os.path.join(d, "data", "candidates.jsonl"), encoding="utf-8").read(), before)
+                self.assertFalse(os.path.exists(os.path.join(d, "data", "test.jsonl")))
+
+    def test_filter_and_train_refuse_rows_without_the_owner_source(self):
+        good = dict(C.row_of(checkpoint()), gold=ALTS[1])
+        foreign = dict(good, id="x", source="local")
+        with tempfile.TemporaryDirectory() as d:
+            chronos_task_dir(d, candidates=[good, foreign], train=[foreign])
+            with self.assertRaises(SystemExit) as e:
+                cli.main(["filter", d])
+            self.assertIn("refused", str(e.exception))
+            self.assertIn("row 2", str(e.exception))
+            self.assertFalse(os.path.exists(os.path.join(d, "data", "filter_check.json")))
+            with self.assertRaises(SystemExit) as e:
+                cli.main(["train", d, "--run", "r1"])
+            self.assertIn("source 'local'", str(e.exception))
+        with tempfile.TemporaryDirectory() as d:
+            chronos_task_dir(d, candidates=[good])
+            C.require_owner_file(os.path.join(d, "data", "candidates.jsonl"))
+
+    def test_the_rows_say_owner_and_chronos(self):
+        with tempfile.TemporaryDirectory() as d:
+            out = os.path.join(d, "c.jsonl")
+            C.run([checkpoint()], fake_model, 3, "unused", out, oracle_fn=fake_oracle)
+            for r in read_jsonl(out):
+                self.assertEqual((r["source"], r["origin"]), ("owner", "chronos"))
+            C.require_owner_rows(read_jsonl(out))
+            with self.assertRaises(C.ChronosRefused):
+                C.require_owner_rows([{"source": "chronos"}])
+
+
+class TestRepairable(unittest.TestCase):
+    def test_a_schema_failure_takes_only_the_same_tool(self):
+        other = {"name": "read", "arguments": {"path": "notes.txt"}}
+        self.assertEqual(C.repairable(checkpoint(), other)[0], False)
+        self.assertIn("another tool", C.repairable(checkpoint(), other)[1])
+        self.assertEqual(C.repairable(checkpoint(), ALTS[1])[0], True)
+        cp = checkpoint(kind="tool_error")
+        self.assertEqual((C.repairable(cp, other)[0], C.repairable(cp, ALTS[1])[0]), (False, True))
+        # the real oracle is not even asked for another tool
+        asked = []
+        def spy(cp_, call, binary, root=None):
+            asked.append(call["name"])
+            return True, "ok"
+        with tempfile.TemporaryDirectory() as d:
+            out = os.path.join(d, "c.jsonl")
+            summary = C.run([checkpoint()], lambda row, n: [answer(other), answer(ALTS[1])], 2, "unused", out, oracle_fn=spy)
+            self.assertEqual(asked, ["write"])
+            self.assertEqual((summary["verified"], summary["written"]), (1, 1))
+            self.assertEqual([r["gold"]["name"] for r in read_jsonl(out)], ["write"])
+        self.assertEqual(C.oracle(checkpoint(), other, "/bin/false")[0], False)
+
+    def test_gate_and_test_never_give_a_candidate(self):
+        for kind in ("gate", "test"):
+            cp = checkpoint(kind=kind)
+            self.assertEqual(C.repairable(cp, ALTS[1])[0], False)
+            self.assertEqual(C.oracle(cp, ALTS[1], "/bin/true")[0], False, "a binary that says exit 0 does not matter")
+            with tempfile.TemporaryDirectory() as d:
+                out = os.path.join(d, "c.jsonl")
+                summary = C.run([cp], fake_model, 3, "unused", out, oracle_fn=lambda *a, **k: (True, "yes"))
+                self.assertEqual((summary["verified"], summary["written"]), (0, 0))
+                self.assertEqual(C.to_candidates(out, cp, [(ALTS[1], True)]), 0)
+                self.assertFalse(os.path.exists(out))
+        self.assertIn("security rule", C.repairable(checkpoint(kind="gate"), ALTS[1])[1])
 
 
 @unittest.skipUnless(os.environ.get("PENELOPE_BIN"), "PENELOPE_BIN names no penelope binary")

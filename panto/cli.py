@@ -22,7 +22,7 @@
   panto live TASK --run ID '{"op": ...}'  append a weight edit that the running training applies between two steps
   panto rankprune TASK --run ID           per-module rank pruning of the adapter to --energy (run id <ID>-rp90)
   panto chronos --task TASK --n N [--run ID]  counterfactuals of the owner's failed calls, checked offline by penelope,
-                                          written to candidates.jsonl (source chronos); then panto filter and train
+                                          written to candidates.jsonl (source owner, origin chronos); then panto filter and train
   panto runs TASK                         table of all runs
   panto selftest                          the unit tests of the engine
 The run id "base" means the student without adapter.
@@ -81,7 +81,24 @@ def _think(t, rid, a):
     return tr.get("think", True) if rid != "base" else True
 
 
+def _chronos_guard(t, what, a=None):
+    """A Chronos task refuses `data`, and `filter` and `train` take only rows with source "owner"."""
+    from .tasks import chronos as C
+    if not isinstance(t, C.ChronosTask):
+        return
+    spec = t.spec
+    try:
+        if what == "data":
+            sys.exit("refused: panto data builds nothing for a Chronos task. The only writer of candidates.jsonl is "
+                     "`panto chronos`; a test set never comes from checkpoints.")
+        name = spec.get("candidates_file", "candidates.jsonl") if what == "filter" else (getattr(a, "data", "") or spec["train_file"])
+        C.require_owner_file(os.path.join(spec.path("data"), name))
+    except C.ChronosRefused as e:
+        sys.exit(str(e))
+
+
 def cmd_data(t, a):
+    _chronos_guard(t, "data")
     spec = t.spec
     if a.split == "test":
         only = set(a.only.split(",")) if a.only else None
@@ -121,6 +138,7 @@ def cmd_data(t, a):
 
 def cmd_filter(t, a):
     from .report import check_data, filter_rows
+    _chronos_guard(t, "filter")
     spec = t.spec
     cand = read_jsonl(os.path.join(spec.path("data"), spec.get("candidates_file", "candidates.jsonl")))
     tests = {n: read_jsonl(os.path.join(spec.path("data"), f)) for n, f in spec["test_sets"].items()}
@@ -180,6 +198,7 @@ def cmd_distill(t, a):
 
 def cmd_train(t, a):
     from . import train
+    _chronos_guard(t, "train", a)
     rd = _run_dir(t, a.run)
     soft = os.path.join(t.spec.path("cache"), a.soft_from or a.run, "teacher_soft.pt")
     if a.mode != "gold" and not os.path.exists(soft):

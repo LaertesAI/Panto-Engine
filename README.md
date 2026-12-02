@@ -213,10 +213,13 @@ switch of Penelope (`recorder: "on"`, off by default, local file, nothing sent).
    `panto.tasks.chronos.ChronosTask`, then `panto chronos --task TASK --n 4 [--run ID] [--penelope-bin PATH]`. The local
    student writes N other calls per checkpoint. `penelope replay verify` checks each one offline (known tool, schema
    met, not the failed call, not a call that failed in the recording). Only calls with exit code 0 are appended to
-   `data/candidates.jsonl` as rows with `gold`, `kind: "call"`, `source: "chronos"` and `checkpoint: "SESSION:STEP"`.
+   `data/candidates.jsonl` as rows with `gold`, `kind: "call"`, `source: "owner"`, `origin: "chronos"` and `checkpoint: "SESSION:STEP"`. The alternative must use the same tool
+   as the failed call (kinds `schema`, `tool_error`, `screen`). `panto data` refuses a Chronos task, and `panto filter` and
+   `panto train` refuse rows without `source: "owner"`.
 4. `panto filter TASK`, then `panto train TASK --run ID`, unchanged.
 
-A checkpoint whose failure was a failed test run gives exit 3 ("needs a test run"), never a candidate. A schema check
+A checkpoint whose failure was a failed test run gives exit 3 ("needs a test run"), never a candidate. A checkpoint of
+kind `gate` (a refused security rule) gives none either. A schema check
 says a call is well formed, not that it solves the task.
 
 Data rule: data of users never enters the training of the Laertes models. Only the owner's own sessions do.
