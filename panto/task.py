@@ -24,6 +24,13 @@ class TaskSpec(dict):
         return p if os.path.isabs(p) else os.path.join(self["dir"], p)
 
 
+class Task:
+    """Minimal base class for custom Panto tasks."""
+
+    def __init__(self, spec):
+        self.spec = spec
+
+
 def load(task_json):
     task_json = os.path.abspath(task_json)
     if os.path.isdir(task_json):
