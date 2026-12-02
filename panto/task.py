@@ -25,10 +25,28 @@ class TaskSpec(dict):
 
 
 class Task:
-    """Minimal base class for custom Panto tasks."""
+    """Complete base class for custom Panto tasks (Telemach, Utis, etc.)."""
 
     def __init__(self, spec):
         self.spec = spec
+
+    def teacher_prompt(self, tok, row, think=True):
+        return self.prompt(tok, row, think)
+
+    def finished(self, text, think=True):
+        return False
+
+    def guard(self, tok, row, think=True):
+        return None
+
+    def dedup_key(self, row):
+        return str(row.get("request") or row.get("prompt") or row.get("id") or "").strip().lower()
+
+    def aggregate(self, rows, scores):
+        n = len(scores)
+        ok = sum(1 for s in scores if s.get("call_ok"))
+        rate = round(100.0 * ok / n, 2) if n else 0.0
+        return {"all": {"n": n, "call_ok": ok, "call_rate": rate, "exact": ok, "exact_rate": rate}}
 
 
 def load(task_json):
