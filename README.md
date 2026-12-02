@@ -1,9 +1,30 @@
+<p align="center"><img src="docs/header.svg" alt="Panto Engine — Day/Night Training & Distillation Engine of Laertes" width="100%"></p>
+
+<p align="center">
+  <a href="pyproject.toml"><img src="https://img.shields.io/badge/version-0.1.0-D2693F?style=flat-square&labelColor=181818" alt="version 0.1.0"></a>
+  <a href="tests/"><img src="https://img.shields.io/badge/tests-159_passing-6FA58C?style=flat-square&labelColor=181818" alt="159 tests passing"></a>
+  <a href="panto/sleep.py"><img src="https://img.shields.io/badge/training-Day%2FNight_Sleep-D2693F?style=flat-square&labelColor=181818" alt="Day/Night Sleep"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Source--Available_(No_Derivatives)-D2693F?style=flat-square&labelColor=181818" alt="Source-Available Non-Derivative"></a>
+</p>
+
 # Panto Engine
 
-The training engine of Laertes. The name is short for Pantognostis, Greek for "the one who knows all": the engine
+The training engine of **Laertes**. The name is short for *Pantognostis*, Greek for "the one who knows all": the engine
 keeps the record of every run and of every error a model made.
 
-Version 0.1.0 (`pyproject.toml`, 2026-11-25), state of 2026-11-30 (`main` after PR 6, engine code of branch `engine-0.1`, last commit `0ceeb4e`). The engine trains a small student with LoRA, lets a larger open teacher label the
+<p align="center"><img src="docs/panto-sleep-loop.jpg" alt="Day / Night Sleep Consolidation — Panto Engine + Nostos 0.6B" width="90%"></p>
+
+**Key capabilities on `main` (159 unit tests passing):**
+- **Day/Night Sleep Consolidation (`panto/sleep.py`, `panto/goal.py`):** Day LoRA rounds with strict regression gates + Night replay dreams (KL anchor against forgetting) and `k=4` self-practice sampling.
+- **Spectral Surgery, OPLoRA, TIES-Merging & DARE (`panto/surgery.py`, `panto/guardproj.py`, `panto/rankprune.py`):** Protect prior capabilities during continual training and prune LoRA ranks per module.
+- **Vocabulary Pruning & Distillation (`panto/distill.py`):** Shrink student embeddings/lm_head to domain tokens with soft-label remapping and temperature-scaled KL.
+- **Looped Transformers, Entropy Curriculum & Lossless Speculative Drafting (`panto/looped.py`, `panto/curriculum.py`, `panto/specdecode.py`):** Weight-tied `LoopedBand` + `AdaptiveLoopHalting`, reference-free SimPO abstention margin loss, and exact rejection-sampling speculative verification.
+
+> **License:** Free to download, inspect, and run for personal, educational, and non-commercial research use. **No modifications, derivative works, redistribution, or commercial use** without written permission from Laertes AI. See [`LICENSE`](LICENSE).
+
+---
+
+Version 0.1.0 (`pyproject.toml`, 2026-11-25), updated 2026-12-02 (`main`). The engine trains a small student with LoRA, lets a larger open teacher label the
 training data, and measures every run on frozen test sets: correctness per subset, kinds of error, speed per call
 and memory. The first task on the engine is Nostos v2 (tool calling, `../models/nostos/v2`).
 
