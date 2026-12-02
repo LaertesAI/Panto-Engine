@@ -754,8 +754,9 @@ def main(argv=None):
             ap.error("chronos needs --task TASK")
     if a.cmd == "selftest":
         return cmd_selftest(a)
-    os.environ.setdefault("HF_HUB_OFFLINE", "1")
-    os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
+    if os.environ.get("PANTO_OFFLINE") == "1":
+        os.environ.setdefault("HF_HUB_OFFLINE", "1")
+        os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
     os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     t = task_mod.load(a.task)
     t0 = time.time()
