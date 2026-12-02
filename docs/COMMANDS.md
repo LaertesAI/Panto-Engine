@@ -17,6 +17,7 @@ State: 2026-11-30, `engine-0.1` as merged in PR 6 (`panto/cli.py`, 329 lines). E
 | `panto critique TASK --run ID --set S` | stage 6: error report by kind of error and gold tool | `--set` (required) |
 | `panto loop TASK --run ID` | stages 3 to 6: teach (when the mode needs labels and none exist), train, eval without and with guard, bench, critique of every set | training flags below |
 | `panto probe TASK --run ID "request"` | one request with its timing and load time | `--host` (`claude-code`), `--tools A,B`, `--device`, `--think/--no-think` |
+| `panto chronos --task TASK --n N` | counterfactual calls for the owner's failed calls (checkpoints from `penelope replay checkpoints --owner`), checked offline by `penelope replay verify`, verified ones appended to `candidates.jsonl` (source `owner`, origin `chronos`; the alternative uses the same tool as the failed call) | `--n` (4), `--run` (`base`), `--temperature` (0.8), `--seed` (0), `--device`, `--penelope-bin` (`PENELOPE_BIN`, then the PATH), `--penelope-root`, `--think/--no-think` |
 | `panto export TASK --run ID --out DIR` | student with merged adapter as a plain model folder plus `nostos_meta.json` | `--out` (required) |
 | `panto runs TASK` | table of all runs | none |
 | `panto selftest` | the 21 unit tests (`tests/test_engine.py`), exit code 0 when all pass | none |

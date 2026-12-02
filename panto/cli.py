@@ -21,6 +21,8 @@
   panto attribute TASK --run ID [--samples 2000]  neurons and layers behind the wrong "none" at "- tool:" (reads only)
   panto live TASK --run ID '{"op": ...}'  append a weight edit that the running training applies between two steps
   panto rankprune TASK --run ID           per-module rank pruning of the adapter to --energy (run id <ID>-rp90)
+  panto chronos --task TASK --n N [--run ID]  counterfactuals of the owner's failed calls, checked offline by penelope,
+                                          written to candidates.jsonl (source owner, origin chronos); then panto filter and train
   panto runs TASK                         table of all runs
   panto selftest                          the unit tests of the engine
 The run id "base" means the student without adapter.
@@ -79,7 +81,24 @@ def _think(t, rid, a):
     return tr.get("think", True) if rid != "base" else True
 
 
+def _chronos_guard(t, what, a=None):
+    """A Chronos task refuses `data`, and `filter` and `train` take only rows with source "owner"."""
+    from .tasks import chronos as C
+    if not isinstance(t, C.ChronosTask):
+        return
+    spec = t.spec
+    try:
+        if what == "data":
+            sys.exit("refused: panto data builds nothing for a Chronos task. The only writer of candidates.jsonl is "
+                     "`panto chronos`; a test set never comes from checkpoints.")
+        name = spec.get("candidates_file", "candidates.jsonl") if what == "filter" else (getattr(a, "data", "") or spec["train_file"])
+        C.require_owner_file(os.path.join(spec.path("data"), name))
+    except C.ChronosRefused as e:
+        sys.exit(str(e))
+
+
 def cmd_data(t, a):
+    _chronos_guard(t, "data")
     spec = t.spec
     if a.split == "test":
         only = set(a.only.split(",")) if a.only else None
@@ -119,6 +138,7 @@ def cmd_data(t, a):
 
 def cmd_filter(t, a):
     from .report import check_data, filter_rows
+    _chronos_guard(t, "filter")
     spec = t.spec
     cand = read_jsonl(os.path.join(spec.path("data"), spec.get("candidates_file", "candidates.jsonl")))
     tests = {n: read_jsonl(os.path.join(spec.path("data"), f)) for n, f in spec["test_sets"].items()}
@@ -178,6 +198,7 @@ def cmd_distill(t, a):
 
 def cmd_train(t, a):
     from . import train
+    _chronos_guard(t, "train", a)
     rd = _run_dir(t, a.run)
     soft = os.path.join(t.spec.path("cache"), a.soft_from or a.run, "teacher_soft.pt")
     if a.mode != "gold" and not os.path.exists(soft):
@@ -361,6 +382,31 @@ def cmd_probe(t, a):
     o = decode_one(model, tok, t.prompt(tok, row, think), t, think, t.guard(tok, row, think))
     print(o["output"])
     print(json.dumps({k: v for k, v in o.items() if k != "output"} | {"load_s": load_s}))
+
+
+def cmd_chronos(t, a):
+    import shutil
+    from .tasks import chronos as C
+    if not isinstance(t, C.ChronosTask):
+        sys.exit("panto chronos needs a task whose class extends panto.tasks.chronos.ChronosTask")
+    if "checkpoints" not in t.spec:
+        sys.exit('task.json needs "checkpoints": the file that penelope replay checkpoints --owner wrote')
+    binary = a.penelope_bin or os.environ.get("PENELOPE_BIN") or shutil.which("penelope")
+    if not binary:
+        sys.exit("panto chronos needs the penelope binary: --penelope-bin, PENELOPE_BIN or the PATH")
+    try:
+        cps = C.read_checkpoints(t.spec.path("checkpoints"))
+    except C.ChronosRefused as e:
+        sys.exit(str(e))
+    from .evaluate import _load
+    _gpu()
+    tok, model, _ = _load(t.spec, _adapter(t, a.run), a.device)
+    think = _think(t, a.run, a)
+    fn = C.model_generate(t, tok, model, think, temperature=a.temperature, seed=a.seed)
+    out = os.path.join(t.spec.path("data"), t.spec.get("candidates_file", "candidates.jsonl"))
+    summary = C.run(cps, fn, a.n, binary, out, root=a.penelope_root or None)
+    write_json(os.path.join(t.spec.path("data"), "chronos_last.json"), summary | {"time": now(), "n": a.n, "run": a.run})
+    print(json.dumps(summary, ensure_ascii=False))
 
 
 def cmd_export(t, a):
@@ -613,6 +659,18 @@ def main(argv=None):
     p.add_argument("--host", default="claude-code")
     p.add_argument("--tools", default="")
     p.add_argument("--device", default=None)
+    p = sub.add_parser("chronos")
+    p.add_argument("task", nargs="?")
+    p.add_argument("--task", dest="task_opt", default=None)
+    p.add_argument("--n", type=int, default=4, help="alternatives per failed call")
+    p.add_argument("--run", default="base")
+    p.add_argument("--think", dest="think", action="store_true", default=None)
+    p.add_argument("--no-think", dest="think", action="store_false")
+    p.add_argument("--temperature", type=float, default=0.8)
+    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--device", default=None)
+    p.add_argument("--penelope-bin", default="", help="the penelope binary (default PENELOPE_BIN, then the PATH)")
+    p.add_argument("--penelope-root", default="", help="the .penelope folder that holds the recordings")
     p = add("export", run)
     p.add_argument("--out", required=True)
     p = add("scan", run, think)
@@ -664,6 +722,10 @@ def main(argv=None):
     p.add_argument("--out", default="", help="adapter folder, default cache/<run>-rp<energy>/adapter")
     sub.add_parser("selftest")
     a = ap.parse_args(argv)
+    if a.cmd == "chronos":
+        a.task = a.task_opt or a.task
+        if not a.task:
+            ap.error("chronos needs --task TASK")
     if a.cmd == "selftest":
         return cmd_selftest(a)
     os.environ.setdefault("HF_HUB_OFFLINE", "1")
