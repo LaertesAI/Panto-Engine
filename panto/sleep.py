@@ -76,21 +76,28 @@ def _free():
 
 
 def _text_key(row):
-    return hashlib.sha1(str(row.get("request", "")).strip().lower().encode()).hexdigest()
+    raw = str(row.get("request") or row.get("prompt") or "").strip().lower()
+    return hashlib.sha1(raw.encode()).hexdigest() if raw else None
 
 
 def test_keys(task):
-    """Ids and request hashes of every test set row. Only prepare and morning call this, never train."""
+    """Ids and request/prompt hashes of every test set row. Only prepare and morning call this, never train."""
     ids, texts = set(), set()
     for fname in task.spec["test_sets"].values():
         for r in read_jsonl(os.path.join(task.spec.path("data"), fname)):
             ids.add(r["id"])
-            texts.add(_text_key(r))
+            tk = _text_key(r)
+            if tk:
+                texts.add(tk)
     return ids, texts
 
 
 def drop_test_rows(rows, ids, texts):
-    keep = [r for r in rows if r["id"] not in ids and _text_key(r) not in texts]
+    keep = []
+    for r in rows:
+        tk = _text_key(r)
+        if r["id"] not in ids and (tk is None or tk not in texts):
+            keep.append(r)
     return keep, len(rows) - len(keep)
 
 
