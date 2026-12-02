@@ -428,6 +428,28 @@ def cmd_scan(t, a):
              dev=a.device)
 
 
+def cmd_owp(t, a):
+    from .models import load_student, load_tok
+    from .owp import WeightProgram
+    rd = _run_dir(t, a.run)
+    prog = WeightProgram.from_file(a.program)
+    if a.device != "cpu":
+        _gpu()
+    tok = load_tok(t.spec["student"])
+    model = load_student(t.spec["student"], _adapter(t, a.run), dev=a.device, merge=True)
+    ledger = os.path.join(rd, "owp_ledger.jsonl")
+    summary = prog.run(model, gate_fn=None, ledger_path=ledger)
+    write_json(os.path.join(rd, "owp.json"), summary)
+    if a.out:
+        out = os.path.expanduser(a.out)
+        os.makedirs(out, exist_ok=True)
+        model.save_pretrained(out)
+        tok.save_pretrained(out)
+        print(f"owp: {summary['committed']}/{summary['steps']} committed -> {out}", flush=True)
+    else:
+        print(f"owp: {summary['committed']}/{summary['steps']} committed (ledger: {ledger})", flush=True)
+
+
 def cmd_edit(t, a):
     from . import edit
     root = t.spec.path("runs")
@@ -659,6 +681,10 @@ def main(argv=None):
     p.add_argument("--host", default="claude-code")
     p.add_argument("--tools", default="")
     p.add_argument("--device", default=None)
+    p = add("owp", run)
+    p.add_argument("--program", required=True, help="JSON file with declarative Open Weight Programming steps")
+    p.add_argument("--out", default="", help="optional output folder to save the programmed model")
+    p.add_argument("--device", default="cuda", choices=["cuda", "cpu"])
     p = sub.add_parser("chronos")
     p.add_argument("task", nargs="?")
     p.add_argument("--task", dest="task_opt", default=None)
