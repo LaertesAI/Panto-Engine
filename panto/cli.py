@@ -452,7 +452,10 @@ def cmd_runs(t, a):
 
 def cmd_selftest(a):
     import unittest
-    suite = unittest.defaultTestLoader.discover(os.path.join(os.path.dirname(HERE), "tests"))
+    root = os.path.dirname(HERE)
+    if root not in sys.path:
+        sys.path.insert(0, root)
+    suite = unittest.defaultTestLoader.discover(os.path.join(root, "tests"), top_level_dir=root)
     r = unittest.TextTestRunner(verbosity=2).run(suite)
     sys.exit(0 if r.wasSuccessful() else 1)
 
