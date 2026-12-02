@@ -201,6 +201,11 @@ def _generate(task, model, tok, rows, think, k, temperature, batch_size, token_b
     prompts = [task.prompt(tok, r, think) for r in rows]
     lens = [len(tok(p, add_special_tokens=False).input_ids) for p in prompts]
     dev = next(model.parameters()).device
+    total_target = len(rows) * k
+    start_done = len(done)
+    t_start = time.time()
+    t_log = t_start
+    print(f"  [prepare] generating {total_target} answers ({start_done} resumed, bs={batch_size}, budget={token_budget})...", flush=True)
     f = open(partial, "a", encoding="utf-8") if partial else None
     try:
         for s in range(k):
@@ -209,7 +214,7 @@ def _generate(task, model, tok, rows, think, k, temperature, batch_size, token_b
                 if all((i, s) in done for i in idx):
                     continue
                 if pause.requested():
-                    pause.exit_paused(f"generation, {len(done)} of {len(rows) * k} answers saved to {partial}")
+                    pause.exit_paused(f"generation, {len(done)} of {total_target} answers saved to {partial}")
                 for i, o in zip(idx, decode_batch(model, tok, [prompts[i] for i in idx], task, think, None, max_new,
                                                   temperature, gen)):
                     done[(i, s)] = o["output"].strip()
@@ -217,6 +222,16 @@ def _generate(task, model, tok, rows, think, k, temperature, batch_size, token_b
                         f.write(json.dumps({"i": i, "s": s, "o": done[(i, s)]}, ensure_ascii=False) + "\n")
                 if f:
                     f.flush()
+                now_t = time.time()
+                if now_t - t_log >= 15.0 or len(done) >= total_target:
+                    dt = max(0.1, now_t - t_start)
+                    made = len(done) - start_done
+                    rate = made / dt
+                    rem = max(0, total_target - len(done))
+                    eta = (rem / rate / 60.0) if rate > 0 else 0.0
+                    pct = 100.0 * len(done) / max(1, total_target)
+                    print(f"  [prepare] {len(done)}/{total_target} ({pct:.1f}%) | {rate:.2f} ans/s | ETA {eta:.1f} min", flush=True)
+                    t_log = now_t
     finally:
         if f:
             f.close()
