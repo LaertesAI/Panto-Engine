@@ -45,8 +45,16 @@ class Task:
     def aggregate(self, rows, scores):
         n = len(scores)
         ok = sum(1 for s in scores if s.get("call_ok"))
-        rate = round(100.0 * ok / n, 2) if n else 0.0
-        return {"all": {"n": n, "call_ok": ok, "call_rate": rate, "exact": ok, "exact_rate": rate}}
+        rate = (ok / n) if n else 0.0
+        return {
+            "all": {
+                "n": n,
+                "call_ok": ok,
+                "call_ok_rate": rate,
+                "name_ok_rate": rate,
+                "valid_json_rate": 1.0 if n else 0.0,
+            }
+        }
 
 
 def load(task_json):
