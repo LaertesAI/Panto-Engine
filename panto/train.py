@@ -300,7 +300,7 @@ def run(task, run_dir, out_dir, mode="mix", think=True, epochs=1, lr=3e-4, seed=
         e = {"ids": p + a, "p0": len(p), "m": len(a), "ce": mode != "soft" and r.get("_ce", True),
              "anchor": anchor > 0 and bool(anc),
              "source": "dream" if r.get("_ce") is False else (r.get("source") or "real")}
-        if not e["ce"] and not e["anchor"]:
+        if mode != "soft" and not e["ce"] and not e["anchor"]:
             continue                                      # a dream without anchor carries no loss
         if decision_weight != 1.0 and e["ce"]:
             e["w"] = decision_weights(tok, (tgt or task.target(r, think)) + eot, len(a), decision_weight)
@@ -376,6 +376,8 @@ def run(task, run_dir, out_dir, mode="mix", think=True, epochs=1, lr=3e-4, seed=
     opt = (PinnedOffloadAdamW(opt_params, lr=lr, weight_decay=0.0) if offload_opt
            else torch.optim.AdamW(opt_params, lr=lr, weight_decay=0.0))
     total = len(batches) * epochs
+    if total == 0:
+        raise ValueError(f"no trainable batches (mode={mode}, rows={len(rows)}, aligned={aligned}, ex={len(ex)})")
     stage = None
     if unfreeze:
         stage = unfreeze_stage(0, total, n_layers, unfreeze)
