@@ -1,6 +1,7 @@
 [project]
 name = "panto-engine"
 version = "0.1.0"
+license = { text = "Apache-2.0" }
 description = "Training and measuring engine of Laertes: data, filter, teacher, LoRA student, evaluation, speed bench, error report"
 requires-python = ">=3.10"
 dependencies = ["torch", "transformers>=4.45", "peft", "bitsandbytes", "numpy"]
